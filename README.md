@@ -1,8 +1,12 @@
 # @pluswithai/cli
 
-Run your [Pluswithai](https://pluswithai.com) tests from CI and the terminal.
-It starts the runs, waits for them and exits non-zero when one fails.
+Run your [Pluswithai](https://pluswithai.com) tests from CI and the terminal, and
+send a team of agents to hunt bugs on your site.
 
+![pluswithai hunt following a real bug hunt on Gitea's issues: the areas each agent started and finished, and each verified bug as it arrived](https://raw.githubusercontent.com/pluswithai/cli/main/docs/hunt-live.png)
+
+- `run` starts your tests, waits for them and exits non-zero when one fails.
+- `hunt` starts a bug hunt and follows it live; every bug it lists was reproduced, with a video.
 - No runtime dependencies. Node 18.3 or later.
 - Readable CI logs, a GitHub step summary, failure annotations and JUnit XML.
 - Your API key is only read from the environment, and it is never printed.
@@ -76,6 +80,7 @@ Inside GitHub Actions, the CLI also:
 | Command | What it does |
 |---|---|
 | `pluswithai run --project <name>` | Start runs in the cloud, wait for them, exit with their verdict |
+| `pluswithai hunt <project> --url <site>` | Start a bug hunt by a team of agents and follow it live |
 | `pluswithai local --project <name>` | Run the project's tests on this machine, e.g. against `localhost` |
 | `pluswithai pull --project <name>` | Download the project's files to run them yourself |
 | `pluswithai projects` | List your projects |
@@ -102,6 +107,42 @@ its own too (`pluswithai pull` only downloads). The site's HTTP auth and extra
 headers stay on Pluswithai: set `PLUSWITHAI_HTTP_USERNAME`,
 `PLUSWITHAI_HTTP_PASSWORD` and `PLUSWITHAI_EXTRA_HEADERS` (a JSON object) when
 the site needs them. Needs Node.js 18+.
+
+## Bug hunts
+
+`pluswithai hunt` starts a bug hunt: a team of agents explores the site, each
+in its own browser, and lists every bug it verified (reproduced and confirmed
+a defect), one line each with a signed video link (clickable in a terminal,
+the URL in CI). In a terminal it follows the hunt live;
+in CI (`CI=1`) or a pipe it prints plain lines; `--json` waits for the hunt
+to end and prints its bugs as one JSON array (id, title, severity, videoUrl,
+steps, expected, actual).
+
+```bash
+pluswithai hunt shop --url https://staging.example.com --agents 6
+pluswithai hunt shop-run-7 --new-project --url https://staging.example.com --detach
+pluswithai hunt shop --session s8kq2           # follow a hunt again
+pluswithai hunt shop --session s8kq2 --bug 3      # bug #3 (or its id): steps, expected, actual
+pluswithai hunt shop --stop --session s8kq2    # stop the lead and every agent
+```
+
+Each agent works in its own browser. The `watch` link opens a live view of
+them, with nothing else on the page:
+
+![The live view of a bug hunt: fifteen agents, each in its own browser, testing Gitea's issues](https://raw.githubusercontent.com/pluswithai/cli/main/docs/agents-live.gif)
+
+When it ends, every bug is listed with its severity and a link to its video:
+
+![The end of the same hunt: twelve verified bugs by severity, each with its video, and the summary](https://raw.githubusercontent.com/pluswithai/cli/main/docs/hunt-done.png)
+
+When the account's agents are busy, `--wait` (the default) retries until
+`--wait-timeout` (30m), `--take-available` starts with the free ones and
+`--no-wait` exits 2. Ctrl+C stops following; the hunt keeps running. The
+`watch` line is a public live view of the agents' browsers. The key needs
+Agent (write + run) access. Exit codes: 0 finished, stopped or detached, 1 ended
+in error or out of credits, 2 usage or busy pool (`--no-wait`), 3 Pluswithai or
+network error, 4 gave up waiting for agents (or, with `--stop`, the agents
+are still stopping).
 
 ## AI agents (MCP)
 
