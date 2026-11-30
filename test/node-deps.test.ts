@@ -125,3 +125,41 @@ describe("nodeDeps — files and processes for a local run", () => {
     await expect(deps.spawn("pwai-no-such-command-xyz", [], { cwd: tmpdir(), env: process.env })).rejects.toThrow();
   });
 });
+
+describe("nodeDeps — hunt wiring", () => {
+  it("reads the terminal's size, 80×24 when unknown", () => {
+    const deps = nodeDeps({ argv: [], env: {} });
+    const tty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    const cols = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+    const rows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+    try {
+      Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdout, "columns", { value: 120, configurable: true });
+      Object.defineProperty(process.stdout, "rows", { value: 50, configurable: true });
+      expect(deps.terminal()).toEqual({ tty: true, columns: 120, rows: 50 });
+      Object.defineProperty(process.stdout, "isTTY", { value: undefined, configurable: true });
+      Object.defineProperty(process.stdout, "columns", { value: undefined, configurable: true });
+      Object.defineProperty(process.stdout, "rows", { value: undefined, configurable: true });
+      expect(deps.terminal()).toEqual({ tty: false, columns: 80, rows: 24 });
+    } finally {
+      if (tty) Object.defineProperty(process.stdout, "isTTY", tty);
+      else delete (process.stdout as { isTTY?: boolean }).isTTY;
+      if (cols) Object.defineProperty(process.stdout, "columns", cols);
+      else delete (process.stdout as { columns?: number }).columns;
+      if (rows) Object.defineProperty(process.stdout, "rows", rows);
+      else delete (process.stdout as { rows?: number }).rows;
+    }
+  });
+
+  it("listens for Ctrl+C until told to stop", () => {
+    const deps = nodeDeps({ argv: [], env: {} });
+    const handler = vi.fn();
+    const before = process.listenerCount("SIGINT");
+    const stop = deps.onInterrupt(handler);
+    expect(process.listenerCount("SIGINT")).toBe(before + 1);
+    process.emit("SIGINT");
+    expect(handler).toHaveBeenCalledTimes(1);
+    stop();
+    expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});

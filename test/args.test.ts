@@ -189,3 +189,67 @@ describe("parseCommand — local and pull (a local run)", () => {
     expect(helpText("pull")).toContain("npx playwright test");
   });
 });
+
+describe("parseCommand — hunt", () => {
+  const U = "https://staging.example.com";
+  const base = { kind: "hunt", global: {}, project: "shop", sessionId: undefined, url: U, agents: undefined, context: undefined, newProject: false, pool: "wait", waitTimeoutSec: 1800, follow: true, json: false };
+  const err = (argv: string[]) => () => parseCommand(["hunt", ...argv]);
+
+  it("applies the defaults: wait for the pool 30 minutes, follow", () => {
+    expect(parseCommand(["hunt", "shop", "--url", U])).toEqual(base);
+    expect(parseCommand(["hunt", "--project", "shop", "--url", U])).toEqual(base);
+  });
+
+  it("reads every flag", () => {
+    expect(parseCommand(["hunt", "gitea-1", "--url", "http://x.test", "--agents", "15", "--context", "admin/admin", "--new-project", "--take-available", "--detach", "--json", "--api-url", "https://api.x"])).toEqual({
+      ...base, global: { apiUrl: "https://api.x" }, project: "gitea-1", url: "http://x.test", agents: 15, context: "admin/admin", newProject: true, pool: "available", follow: false, json: true,
+    });
+    expect(parseCommand(["hunt", "shop", "--url", U, "--no-wait"])).toMatchObject({ pool: "none" });
+    expect(parseCommand(["hunt", "shop", "--url", U, "--wait", "--follow"])).toMatchObject({ pool: "wait", follow: true });
+  });
+
+  it.each([["90s", 90], ["30m", 1800], ["2h", 7200], ["45", 45], ["1.5m", 90]])("--wait-timeout %s → %i s", (v, s) => {
+    expect(parseCommand(["hunt", "shop", "--url", U, "--wait-timeout", v])).toMatchObject({ waitTimeoutSec: s });
+  });
+
+  it.each([["0"], ["soon"], ["-5m"], ["5d"]])("rejects --wait-timeout %s", (v) => {
+    expect(err(["shop", "--url", U, `--wait-timeout=${v}`])).toThrow("--wait-timeout must be a duration");
+  });
+
+  it("follows or stops a hunt that already started", () => {
+    expect(parseCommand(["hunt", "shop", "--session", "s1"])).toEqual({ ...base, sessionId: "s1", url: undefined });
+    expect(parseCommand(["hunt", "shop", "--session", "s1", "--bug", "c_1", "--json"])).toEqual({ kind: "hunt-bug", global: {}, project: "shop", sessionId: "s1", bugId: "c_1", json: true });
+    expect(parseCommand(["hunt", "shop", "--stop", "--session", "s1", "--json"])).toEqual({ kind: "hunt-stop", global: {}, project: "shop", sessionId: "s1", json: true });
+  });
+
+  it.each([
+    [["a", "b", "--url", U], 'Unexpected argument "b".'],
+    [["--url", U], "Missing the project"],
+    [["shop", "--project", "shop", "--url", U], "Name the project once"],
+    [["shop", "--url", U, "--wait", "--no-wait"], "Pass only one of --wait, --take-available and --no-wait."],
+    [["shop", "--url", U, "--follow", "--detach"], "Pass either --follow or --detach"],
+    [["shop", "--stop"], "--stop needs --session"],
+    [["shop", "--bug", "c_1"], "--bug needs --session"],
+    [["shop", "--bug", "c_1", "--session", "s1", "--stop"], "--bug takes only --session: drop --stop."],
+    [["shop", "--stop", "--session", "s1", "--url", U], "--stop takes only --session: drop --url."],
+    [["shop", "--session", "s1", "--agents", "3"], "drop --agents"],
+    [["shop"], "Missing --url"],
+    [["Shop_1", "--new-project", "--url", U], "A new project's name"],
+    [["shop", "--url", U, "--agents", "0"], "--agents must be a whole number from 1 to 45."],
+    [["shop", "--url", U, "--agents", "46"], "--agents must"],
+    [["shop", "--url", U, "--agents", "2.5"], "--agents must"],
+    [["shop", "--url", "not a url"], "--url must be an http(s) address"],
+    [["shop", "--url", "ftp://x.test"], "--url must be an http(s) address"],
+  ])("%j → usage error", (argv, message) => {
+    expect(err(argv)).toThrow(message);
+  });
+
+  it("other commands still take no positionals", () => {
+    expect(() => parseCommand(["projects", "extra"])).toThrow(UsageError);
+  });
+
+  it("documents hunt", () => {
+    expect(helpText()).toContain("hunt");
+    for (const flag of ["--url", "--agents", "--wait", "--no-wait", "--take-available", "--wait-timeout", "--detach", "--session", "--stop", "--bug"]) expect(helpText("hunt")).toContain(flag);
+  });
+});

@@ -31,6 +31,15 @@ export function nodeDeps(proc: { argv: string[]; env: Env; stdin?: NodeJS.Readab
       await writeFile(path, bytes);
     },
     remove: (path) => rm(path, { force: true }),
+    terminal: () => ({ tty: process.stdout.isTTY === true, columns: process.stdout.columns ?? 80, rows: process.stdout.rows ?? 24 }),
+    onInterrupt: (handler) => {
+      // While a hunt is followed, Ctrl+C stops following instead of killing the process mid-line.
+      const listener = () => handler();
+      process.on("SIGINT", listener);
+      return () => {
+        process.off("SIGINT", listener);
+      };
+    },
     exists: (path) => access(path).then(() => true, () => false),
     spawn: (command, args, opts) =>
       new Promise((resolve, reject) => {

@@ -51,6 +51,91 @@ export interface Me {
   isAdmin?: boolean;
 }
 
+/** Bug hunts over the API. */
+export type HuntPool = "wait" | "available" | "none";
+export type HuntStatus = "running" | "done" | "error" | "stopped";
+export type Severity = "high" | "medium" | "low";
+
+export interface HuntAgents {
+  requested: number;
+  granted: number;
+  pool?: number;
+  inUse?: number;
+}
+
+export interface HuntStart {
+  sessionId: string;
+  jobId: string;
+  status: string;
+  agents: HuntAgents;
+  /** A public, signed page with the team's live browsers; absent from older APIs. */
+  watchUrl?: string | null;
+}
+
+export interface HuntStartBody {
+  url: string;
+  agents?: number;
+  context?: string;
+  pool: HuntPool;
+  model?: string;
+}
+
+export interface HuntTeamMember {
+  agent: string;
+  area: string | null;
+  status: "hunting" | "done" | "waiting" | "error";
+  /** The verified bugs of the area the agent is on (of the agent, when it has none), and the worst of them. */
+  bugs: number;
+  severity?: Severity | null;
+}
+
+/**
+ * A verified bug: reproduced and confirmed a defect. The API lists no other findings, and says nothing
+ * of the area or the agent that found it: they are how the hunt was split, not part of the bug.
+ */
+export interface HuntBug {
+  /** Opaque: the board card's id, or "agent:title" before the card exists. */
+  id: string;
+  title: string;
+  severity: Severity;
+  videoUrl: string | null;
+  steps?: string[];
+  expected?: string;
+  actual?: string;
+}
+
+export interface HuntEvent {
+  seq: number;
+  at: number;
+  /** "bug": a bug was verified. */
+  type: "hunt-started" | "area-started" | "area-finished" | "bug" | "hunt-finished";
+  agent?: string;
+  area?: string;
+  bugs?: number;
+  bugId?: string;
+  severity?: Severity;
+  title?: string;
+  status?: HuntStatus;
+}
+
+export interface HuntSnapshot {
+  sessionId: string;
+  status: HuntStatus;
+  startedAt: number;
+  endedAt: number | null;
+  site: string;
+  agents: { requested: number; granted: number };
+  team: HuntTeamMember[];
+  areas: { total: number; done: number; left: number };
+  creditsUsed: number;
+  bugs: HuntBug[];
+  seq: number;
+  events: HuntEvent[];
+  summary: { text: string; notCovered?: string[] } | null;
+  /** Valid while the hunt runs, renewed on each poll. */
+  watchUrl?: string | null;
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -111,6 +196,26 @@ export class Client {
       ...(target.baseUrl ? { baseUrl: target.baseUrl } : {}),
     };
     return (await this.request<{ results: RunResult[] }>("POST", `/projects/${encodeURIComponent(project)}/run-tests`, body)).results;
+  }
+
+  /** A new project (one project per run). */
+  async createProject(name: string, url: string): Promise<void> {
+    await this.request<unknown>("POST", "/projects", { name, url });
+  }
+
+  startHunt(project: string, body: HuntStartBody): Promise<HuntStart> {
+    return this.request<HuntStart>("POST", `/projects/${encodeURIComponent(project)}/agent/hunt`, body);
+  }
+
+  hunt(project: string, sessionId: string, since: number): Promise<HuntSnapshot> {
+    const path = `/projects/${encodeURIComponent(project)}/agent/hunt/${encodeURIComponent(sessionId)}?since=${since}`;
+    return this.request<HuntSnapshot>("GET", path);
+  }
+
+  /** Stops the lead and every agent of the hunt. */
+  stopHunt(project: string, sessionId: string): Promise<{ sessionId: string; status: string }> {
+    const path = `/projects/${encodeURIComponent(project)}/agent/hunt/${encodeURIComponent(sessionId)}/stop`;
+    return this.request<{ sessionId: string; status: string }>("POST", path, {});
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {

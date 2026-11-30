@@ -20,6 +20,9 @@ import {
   whoamiText,
 } from "./report.js";
 import { executeRun, NoTestsError } from "./run.js";
+import { executeHunt, HUNT_EXIT } from "./hunt.js";
+import { bugDetail, createHuntView, findBug, palette } from "./hunt-view.js";
+import { colorDepthOf } from "./wordmark.js";
 import { runMcpProxy } from "./mcp-proxy.js";
 import { defaultDir, LocalSetupError, pullProject, testLocally, type LocalDeps } from "./local.js";
 import { VERSION } from "./version.js";
@@ -36,6 +39,10 @@ export interface MainDeps extends Omit<LocalDeps, "log"> {
   appendFile(path: string, data: string): Promise<void>;
   /** stdin, one line at a time — the MCP stdio transport. */
   stdinLines(): AsyncIterable<string>;
+  /** Whether stdout is a terminal, and how wide it is. */
+  terminal(): { tty: boolean; columns: number; rows: number };
+  /** Registers a Ctrl+C handler; returns the function that removes it. */
+  onInterrupt(handler: () => void): () => void;
 }
 
 export const EXIT = { ok: 0, failed: 1, usage: 2, api: 3, timeout: 4 } as const;
@@ -98,6 +105,24 @@ export async function main(deps: MainDeps): Promise<number> {
       }
       case "run":
         return await runCommand(deps, config, client, command);
+      case "hunt":
+        return await huntCommand(deps, client, command);
+      case "hunt-bug": {
+        const snap = await client.hunt(command.project, command.sessionId, 0);
+        // An id, or the bug's number in order of arrival (#3, as the hunt view shows it).
+        const bug = findBug(snap.bugs, command.bugId);
+        if (!bug) {
+          deps.stderr(line(`error: Hunt ${command.sessionId} lists no bug ${command.bugId}. Its bugs and their ids: pluswithai hunt ${command.project} --session ${command.sessionId} --json`));
+          return EXIT.usage;
+        }
+        print(command.json, bug, bugDetail(palette(deps.terminal().tty && deps.env.NO_COLOR === undefined, colorDepthOf(deps.env.COLORTERM)), bug).join("\n"));
+        return EXIT.ok;
+      }
+      case "hunt-stop": {
+        const stopped = await stopHunt(deps, client, command);
+        print(command.json, stopped.state, stopped.text);
+        return stopped.exitCode;
+      }
       case "pull": {
         const dir = command.dir ?? defaultDir(command.project);
         const pulled = await pullProject(deps, client, command.project, dir);
@@ -144,7 +169,8 @@ export async function main(deps: MainDeps): Promise<number> {
       deps.stderr(line(`error: ${e.message}`));
       const hint = hintFor(e, command);
       if (hint) deps.stderr(line(hint));
-      return EXIT.api;
+      // No credits is the hunt's own failure, not the API's: the same exit as a hunt that ended in error.
+      return e.status === 402 && command.kind === "hunt" ? HUNT_EXIT.failed : EXIT.api;
     }
     deps.stderr(line(`unexpected error: ${redact(describe(e), config.apiKey)}`));
     return EXIT.api;
@@ -153,8 +179,12 @@ export async function main(deps: MainDeps): Promise<number> {
 
 function hintFor(e: ApiError, command: Command): string | null {
   if (e.status === 401) return "Check PLUSWITHAI_API_KEY (create one on the app's API keys page).";
+  if (e.status === 403 && (command.kind === "hunt" || command.kind === "hunt-stop" || command.kind === "hunt-bug")) return "Starting a hunt needs a key with Agent (write + run) access, and a plan with bug hunts.";
+  if (e.status === 402 && command.kind === "hunt") return "The account is out of credits.";
   if (e.status === 403 && command.kind === "run") return "Starting runs needs a key with CI / CLI (read + run) access.";
   if (e.status === 402 && (command.kind === "pull" || command.kind === "local")) return "Your plan cannot download this project's files.";
+  // A hunt followed, stopped or read by its session: either name may be the wrong one.
+  if (e.status === 404 && "sessionId" in command && command.sessionId) return `Check the session id "${command.sessionId}" and the project name "${command.project}": the hunt is looked up in that project.`;
   if (e.status === 404 && "project" in command) return `Check the project name "${command.project}" (pluswithai projects lists them).`;
   return null;
 }
@@ -206,3 +236,66 @@ async function runCommand(
   }
   return outcome.exitCode;
 }
+
+/** After --stop, the hunt reads "running" until its agents' current steps end: wait this long for "stopped". */
+export const HUNT_STOP_WAIT_MS = 120_000;
+
+async function stopHunt(deps: MainDeps, client: Client, command: Extract<Command, { kind: "hunt-stop" }>) {
+  let state = await client.stopHunt(command.project, command.sessionId);
+  const deadline = deps.now() + HUNT_STOP_WAIT_MS;
+  if (state.status === "running" && !command.json) deps.stdout(line(`Stopping hunt ${state.sessionId}: its agents finish their current step…`));
+  while (state.status === "running" && deps.now() < deadline) {
+    await deps.sleep(HUNT_POLL_MS);
+    const snap = await client.hunt(command.project, command.sessionId, 0);
+    state = { sessionId: snap.sessionId, status: snap.status };
+  }
+  const stillRunning = state.status === "running";
+  const text = stillRunning
+    ? `Hunt ${state.sessionId} is still stopping. Check it with: pluswithai hunt ${command.project} --session ${state.sessionId}`
+    : `Hunt ${state.sessionId}: ${state.status}.`;
+  return { state, text, exitCode: stillRunning ? HUNT_EXIT.timeout : EXIT.ok };
+}
+
+/** Polls a running hunt this often; the spinner moves in between. */
+export const HUNT_POLL_MS = 3000;
+export const HUNT_TICK_MS = 250;
+
+async function huntCommand(deps: MainDeps, client: Client, command: Extract<Command, { kind: "hunt" }>): Promise<number> {
+  const terminal = deps.terminal();
+  // CI logs keep every line: no redrawing there, and no colour unless it is a terminal.
+  const ci = !!deps.env.CI && deps.env.CI !== "false" && deps.env.CI !== "0";
+  const view = createHuntView({
+    write: deps.stdout,
+    project: command.project,
+    json: command.json,
+    live: terminal.tty && !ci,
+    color: terminal.tty && deps.env.NO_COLOR === undefined,
+    // Clickable "▶ video" only where a terminal likely renders OSC 8; CI logs and NO_COLOR get the URL as text.
+    links: terminal.tty && !ci && deps.env.NO_COLOR === undefined,
+    // The name in block letters: a live, coloured terminal only; truecolor where COLORTERM says so.
+    banner: terminal.tty && !ci && deps.env.NO_COLOR === undefined && !command.json ? colorDepthOf(deps.env.COLORTERM) : null,
+    depth: colorDepthOf(deps.env.COLORTERM),
+    // Not a terminal (a CI log): lines are not wrapped by anyone, so the view may use its full width.
+    columns: terminal.tty ? terminal.columns : 100,
+    now: deps.now,
+    warn: (text) => deps.stderr(line(text)),
+    ...(terminal.tty ? { size: () => deps.terminal() } : {}),
+  });
+  return executeHunt(
+    { client, view, sleep: deps.sleep, now: deps.now, onInterrupt: deps.onInterrupt },
+    {
+      project: command.project,
+      sessionId: command.sessionId,
+      url: command.url,
+      agents: command.agents,
+      context: command.context,
+      newProject: command.newProject,
+      pool: command.pool,
+      waitTimeoutMs: command.waitTimeoutSec * 1000,
+      follow: command.follow,
+      intervalMs: HUNT_POLL_MS,
+      tickMs: terminal.tty && !ci && !command.json ? HUNT_TICK_MS : HUNT_POLL_MS,
+    },
+  );
+}
+

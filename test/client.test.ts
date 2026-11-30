@@ -142,3 +142,25 @@ describe("Client errors", () => {
     expect(err.message).toContain("pwai_…");
   });
 });
+
+describe("Client hunt routes", () => {
+  it("creates a project, starts, polls and stops a hunt with encoded names", async () => {
+    const { c, calls } = client((url, init) => {
+      if (url.endsWith("/stop")) return json({ sessionId: "s/1", status: "stopped" });
+      if (init.method === "GET") return json({ sessionId: "s/1", status: "running" });
+      return json({ sessionId: "s/1", status: "running" }, 201);
+    });
+    await c.createProject("gitea-issues-1", "https://g.example");
+    expect(calls[0]!.url).toBe("https://api.example/projects");
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ name: "gitea-issues-1", url: "https://g.example" });
+    await c.startHunt("a b", { url: "https://g.example", pool: "wait", agents: 3 });
+    expect(calls[1]!.url).toBe("https://api.example/projects/a%20b/agent/hunt");
+    expect(calls[1]!.init.method).toBe("POST");
+    expect(JSON.parse(String(calls[1]!.init.body))).toEqual({ url: "https://g.example", pool: "wait", agents: 3 });
+    await c.hunt("a b", "s/1", 7);
+    expect(calls[2]!.url).toBe("https://api.example/projects/a%20b/agent/hunt/s%2F1?since=7");
+    expect(await c.stopHunt("a b", "s/1")).toEqual({ sessionId: "s/1", status: "stopped" });
+    expect(calls[3]!.url).toBe("https://api.example/projects/a%20b/agent/hunt/s%2F1/stop");
+    expect(calls[3]!.init.method).toBe("POST");
+  });
+});

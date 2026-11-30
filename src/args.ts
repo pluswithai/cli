@@ -4,8 +4,8 @@
  */
 import { parseArgs, type ParseArgsConfig } from "node:util";
 
-export type CommandName = "run" | "local" | "pull" | "projects" | "tests" | "runs" | "whoami" | "mcp";
-const COMMANDS: readonly CommandName[] = ["run", "local", "pull", "projects", "tests", "runs", "whoami", "mcp"];
+export type CommandName = "run" | "hunt" | "local" | "pull" | "projects" | "tests" | "runs" | "whoami" | "mcp";
+const COMMANDS: readonly CommandName[] = ["run", "hunt", "local", "pull", "projects", "tests", "runs", "whoami", "mcp"];
 
 export interface GlobalFlags {
   apiUrl?: string;
@@ -29,6 +29,23 @@ export type Command =
       json: boolean;
       summary: boolean;
     }
+  | {
+      kind: "hunt";
+      global: GlobalFlags;
+      project: string;
+      /** Follow this hunt instead of starting one. */
+      sessionId: string | undefined;
+      url: string | undefined;
+      agents: number | undefined;
+      context: string | undefined;
+      newProject: boolean;
+      pool: "wait" | "available" | "none";
+      waitTimeoutSec: number;
+      follow: boolean;
+      json: boolean;
+    }
+  | { kind: "hunt-stop"; global: GlobalFlags; project: string; sessionId: string; json: boolean }
+  | { kind: "hunt-bug"; global: GlobalFlags; project: string; sessionId: string; bugId: string; json: boolean }
   | {
       kind: "local";
       global: GlobalFlags;
@@ -79,6 +96,23 @@ const OPTIONS: Record<CommandName, Options> = {
     junit: { type: "string" },
     "no-summary": { type: "boolean" },
   },
+  hunt: {
+    ...GLOBAL,
+    ...PROJECT,
+    url: { type: "string" },
+    agents: { type: "string" },
+    context: { type: "string" },
+    "new-project": { type: "boolean" },
+    wait: { type: "boolean" },
+    "take-available": { type: "boolean" },
+    "no-wait": { type: "boolean" },
+    "wait-timeout": { type: "string" },
+    follow: { type: "boolean" },
+    detach: { type: "boolean" },
+    session: { type: "string" },
+    stop: { type: "boolean" },
+    bug: { type: "string" },
+  },
   local: {
     ...GLOBAL,
     ...PROJECT,
@@ -97,6 +131,82 @@ const OPTIONS: Record<CommandName, Options> = {
 };
 
 const isCommand = (value: string | undefined): value is CommandName => COMMANDS.includes(value as CommandName);
+
+/** Project names as the API takes them: lowercase letters, digits and single hyphens. */
+const PROJECT_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** "30m", "90s", "1h" or a number of seconds. */
+export function duration(value: string | undefined, fallbackSec: number, flag: string, topic: CommandName): number {
+  if (value === undefined) return fallbackSec;
+  const m = /^(\d+(?:\.\d+)?)([smh]?)$/.exec(value.trim());
+  const n = m ? Number(m[1]) * ({ "": 1, s: 1, m: 60, h: 3600 } as Record<string, number>)[m[2]!]! : NaN;
+  if (!(n > 0)) throw new UsageError(`${flag} must be a duration like 90s, 30m or 2h.`, topic);
+  return n;
+}
+
+function httpUrlFlag(value: string, topic: CommandName): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new UsageError("--url must be an http(s) address, e.g. https://staging.example.com.", topic);
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new UsageError("--url must be an http(s) address, e.g. https://staging.example.com.", topic);
+  return value;
+}
+
+function huntCommand(values: Record<string, unknown>, positionals: string[], global: GlobalFlags, json: boolean, topic: CommandName): Command {
+  if (positionals.length > 1) throw new UsageError(`Unexpected argument "${positionals[1]}".`, topic);
+  const project = (values.project as string | undefined) ?? positionals[0];
+  if (!project) throw new UsageError("Missing the project: pluswithai hunt <project> --url <site>.", topic);
+  if (values.project !== undefined && positionals[0] !== undefined) throw new UsageError("Name the project once, either as the first argument or with --project.", topic);
+  const policies = (["wait", "take-available", "no-wait"] as const).filter((f) => values[f] === true);
+  if (policies.length > 1) throw new UsageError("Pass only one of --wait, --take-available and --no-wait.", topic);
+  if (values.follow === true && values.detach === true) throw new UsageError("Pass either --follow or --detach, not both.", topic);
+  const sessionId = values.session as string | undefined;
+  const newProject = values["new-project"] === true;
+  if (values.bug !== undefined) {
+    if (sessionId === undefined) throw new UsageError("--bug needs --session <id>: the hunt that found it.", topic);
+    const extra = ["url", "agents", "context", "new-project", "wait", "take-available", "no-wait", "wait-timeout", "follow", "detach", "stop"].find((f) => values[f] !== undefined);
+    if (extra) throw new UsageError(`--bug takes only --session: drop --${extra}.`, topic);
+    return { kind: "hunt-bug", global, project, sessionId, bugId: values.bug as string, json };
+  }
+  if (values.stop === true) {
+    if (sessionId === undefined) throw new UsageError("--stop needs --session <id>: the hunt to stop.", topic);
+    const extra = ["url", "agents", "context", "new-project", "wait", "take-available", "no-wait", "wait-timeout", "follow", "detach"].find((f) => values[f] !== undefined);
+    if (extra) throw new UsageError(`--stop takes only --session: drop --${extra}.`, topic);
+    return { kind: "hunt-stop", global, project, sessionId, json };
+  }
+  if (sessionId !== undefined) {
+    const starting = ["url", "agents", "context", "new-project", "wait", "take-available", "no-wait", "wait-timeout", "detach"].filter((f) => values[f] !== undefined);
+    if (starting.length) throw new UsageError(`--session follows a hunt that already started: drop --${starting[0]}.`, topic);
+  } else if (values.url === undefined) {
+    throw new UsageError("Missing --url <site> (the site to hunt).", topic);
+  }
+  if (newProject && !PROJECT_NAME.test(project)) {
+    throw new UsageError("A new project's name takes lowercase letters, digits and single hyphens, e.g. gitea-issues-1.", topic);
+  }
+  let agents: number | undefined;
+  if (values.agents !== undefined) {
+    agents = Number(values.agents);
+    if (!Number.isInteger(agents) || agents < 1 || agents > 45) throw new UsageError("--agents must be a whole number from 1 to 45.", topic);
+  }
+  const pool = policies[0] === "take-available" ? "available" : policies[0] === "no-wait" ? "none" : "wait";
+  return {
+    kind: "hunt",
+    global,
+    project,
+    sessionId,
+    url: values.url === undefined ? undefined : httpUrlFlag(values.url as string, topic),
+    agents,
+    context: values.context as string | undefined,
+    newProject,
+    pool,
+    waitTimeoutSec: duration(values["wait-timeout"] as string | undefined, 1800, "--wait-timeout", topic),
+    follow: values.detach !== true,
+    json,
+  };
+}
 
 function seconds(value: string | undefined, fallback: number, flag: string, topic: CommandName): number {
   if (value === undefined) return fallback;
@@ -122,8 +232,10 @@ export function parseCommand(argv: string[]): Command {
   }
 
   let values: Record<string, string | boolean | Array<string | boolean> | undefined>;
+  let positionals: string[];
   try {
-    ({ values } = parseArgs({ args: rest, options: OPTIONS[topic], strict: true, allowPositionals: false }));
+    // Only `hunt` takes a positional: its project (pluswithai hunt <project> --url …).
+    ({ values, positionals } = parseArgs({ args: rest, options: OPTIONS[topic], strict: true, allowPositionals: topic === "hunt" }));
   } catch (e) {
     throw new UsageError((e as Error).message, topic);
   }
@@ -140,6 +252,8 @@ export function parseCommand(argv: string[]): Command {
   };
 
   switch (topic) {
+    case "hunt":
+      return huntCommand(values, positionals, global, json, topic);
     case "run":
       if (values.env !== undefined && values["base-url"] !== undefined) {
         throw new UsageError("Pass either --env or --base-url, not both.", topic);
@@ -219,6 +333,42 @@ Exit codes:
   0  every run passed        1  a run failed
   2  usage or configuration  3  Pluswithai or network error
   4  timed out waiting`,
+  hunt: `Usage: pluswithai hunt <project> --url <site> [options]
+
+Start a bug hunt: a team of agents explores the site, each in its own
+browser, and reports the bugs it finds with a video of each. Follows the hunt
+until it ends and prints every bug and the final summary.
+
+Options:
+  --url <site>           The site to hunt (required unless --session)
+  --agents <n>           How many agents (default: your plan's default size)
+  --context <text>       What the agents should know about the app
+  --new-project          Create <project> first (one project per run keeps
+                         each hunt independent)
+  --wait                 Wait for free agents when the account's pool is busy (default)
+  --take-available       Start at once with the agents that are free
+  --no-wait              Stop with exit code 2 when the pool is busy
+  --wait-timeout <time>  Give up waiting after this long, e.g. 30m (default 30m)
+  --follow               Follow the hunt until it ends (default)
+  --detach               Start it and exit; follow later with --session
+  --session <id>         Follow a hunt that already started
+  --stop                 Stop the hunt --session names: its lead and every agent;
+                         waits up to 2 minutes for their current steps to end
+  --bug <id|n>           Print one bug of the hunt --session names in full:
+                         steps, expected, actual and video. n is the bug's
+                         number (#3 in the hunt's view: the third it found)
+  -p, --project <name>   The project, instead of the first argument
+
+Ctrl+C stops following; the hunt keeps running.
+
+${GLOBAL_HELP}
+
+Exit codes:
+  0  the hunt finished, was stopped, or detached
+  1  the hunt ended in error, or no credits
+  2  usage, or the pool was busy (--no-wait)
+  3  Pluswithai or network error       4  gave up waiting for free agents
+                                          (--stop: the agents are still stopping)`,
   local: `Usage: pluswithai local --project <name> [options]
 
 Run a project's tests on this machine: pull its files, install Playwright the
@@ -300,6 +450,7 @@ Run Pluswithai tests from CI and the terminal.
 
 Commands:
   run        Start runs in the cloud, wait for the results, exit non-zero on failure
+  hunt       Start a bug hunt on a site and follow it as the bugs arrive
   local      Run a project's tests on this machine (e.g. against localhost)
   pull       Download a project's files to run them yourself
   projects   List your projects

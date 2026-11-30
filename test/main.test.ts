@@ -14,6 +14,7 @@ interface FakeApi {
   route?: (method: string, path: string) => Response | undefined;
   /** Exit code per spawned command ("npm", "npx playwright install", "npx playwright test"). */
   spawn?: (command: string, args: string[]) => number;
+  terminal?: { tty: boolean; columns: number; rows?: number };
 }
 
 const b64 = (text: string) => Buffer.from(text).toString("base64");
@@ -35,6 +36,7 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
   const disk: Record<string, string> = {};
   const spawned: Array<{ command: string; args: string[]; cwd: string; env: Record<string, string | undefined> }> = [];
   const polls: Record<string, number> = {};
+  const interrupts: Array<() => void> = [];
   let t = 0;
   const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -87,8 +89,13 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
       spawned.push({ command, args, cwd: opts.cwd, env: opts.env });
       return api.spawn?.(command, args) ?? 0;
     },
+    terminal: () => ({ rows: 40, ...(api.terminal ?? { tty: false, columns: 80 }) }),
+    onInterrupt: (handler) => {
+      interrupts.push(handler);
+      return () => {};
+    },
   };
-  return { deps, out: () => out.join(""), err: () => err.join(""), files, disk, spawned, fetchFn };
+  return { deps, out: () => out.join(""), err: () => err.join(""), files, disk, spawned, fetchFn, interrupts };
 }
 
 describe("main — meta", () => {
@@ -200,6 +207,14 @@ describe("main — API errors", () => {
     const h = harness(["projects"], { route: () => json({ error: "This account has been suspended." }, 403) });
     expect(await main(h.deps)).toBe(3);
     expect(h.err()).not.toContain("CI / CLI (read + run)");
+  });
+
+  it("404 on a hunt's session names the session and the project", async () => {
+    for (const argv of [["--session", "nope"], ["--session", "nope", "--stop"], ["--session", "nope", "--bug", "1"]]) {
+      const h = harness(["hunt", "shop", ...argv], { route: () => json({ error: "hunt not found" }, 404) });
+      expect(await main(h.deps)).toBe(3);
+      expect(h.err()).toContain('Check the session id "nope" and the project name "shop"');
+    }
   });
 
   it("404 names the project", async () => {
@@ -387,5 +402,169 @@ describe("main — pull and local (a local run)", () => {
     const proTest = harness(["local", "-p", "shop"], { route: (_m, p) => (p === "/projects/shop/export" ? json({ error: "Pro feature" }, 402) : undefined) });
     expect(await main(proTest.deps)).toBe(3);
     expect(proTest.err()).toContain("Your plan cannot download");
+  });
+});
+
+describe("main — hunt", () => {
+  const HUNT = "/projects/shop/agent/hunt";
+  const snapshot = (status: string) => ({
+    sessionId: "s1", status, startedAt: 0, endedAt: status === "running" ? null : 60_000, site: "https://shop.example",
+    agents: { requested: 3, granted: 3 }, team: [], areas: { total: 1, done: 1, left: 0 }, creditsUsed: 4,
+    bugs: [{ id: "c_1", title: "Coupons stack wrong", severity: "high", videoUrl: "https://pluswithaiusercontent.com/e/v1", steps: ["Apply two"], expected: "Both", actual: "One" }],
+    seq: 1, events: [{ seq: 1, at: 0, type: "hunt-started" }], summary: status === "running" ? null : { text: "All good." },
+  });
+  const routes = (over: (m: string, p: string) => Response | undefined = () => undefined) => (m: string, p: string) =>
+    over(m, p) ??
+    (p === HUNT && m === "POST" ? json({ sessionId: "s1", jobId: "j1", status: "running", agents: { requested: 3, granted: 3, pool: 6, inUse: 3 } }, 201)
+      : p === `${HUNT}/s1` ? json(snapshot("done"))
+      : p === `${HUNT}/s1/stop` ? json({ sessionId: "s1", status: "stopped" })
+      : undefined);
+
+  it("not a terminal: plain lines, no colour, exit 0 when the hunt is done", async () => {
+    const h = harness(["hunt", "shop", "--url", "https://shop.example"], { route: routes() });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).not.toContain("\u001b[");
+    expect(h.out()).toContain("\n  activity\n");
+    expect(h.out()).not.toContain("team  00:");
+    expect(h.out()).toContain("All good.");
+  });
+
+  it("a terminal: live and coloured; CI keeps the colour but drops the redraw; NO_COLOR drops the colour", async () => {
+    const tty = { tty: true, columns: 90 };
+    const live = harness(["hunt", "shop", "--url", "https://shop.example"], { route: routes(), terminal: tty });
+    expect(await main(live.deps)).toBe(0);
+    expect(live.out()).toContain("\u001b[");
+    expect(live.out()).toContain("team  00:");
+    expect(live.out()).toContain("DONE");
+    // A terminal gets a clickable "▶ video"; CI and NO_COLOR get the URL as text.
+    expect(live.out()).toContain("\u001b]8;;https://pluswithaiusercontent.com/e/v1\u001b\\▶ video");
+    const ci = harness(["hunt", "shop", "--url", "https://shop.example"], { route: routes(), terminal: tty }, { CI: "true" });
+    expect(await main(ci.deps)).toBe(0);
+    expect(ci.out()).not.toContain("team  00:");
+    expect(ci.out()).not.toContain("DONE");
+    expect(ci.out()).toContain("\u001b[");
+    expect(ci.out()).toContain("https://pluswithaiusercontent.com/e/v1");
+    expect(ci.out()).not.toContain("\u001b]8;;");
+    for (const off of ["false", "0"]) {
+      const notCi = harness(["hunt", "shop", "--url", "https://shop.example"], { route: routes(), terminal: tty }, { CI: off });
+      await main(notCi.deps);
+      expect(notCi.out()).toContain("team  00:");
+    }
+    const plain = harness(["hunt", "shop", "--url", "https://shop.example"], { route: routes(), terminal: tty }, { NO_COLOR: "1" });
+    await main(plain.deps);
+    expect(plain.out()).not.toMatch(/\u001b\[\d+m/);
+    expect(plain.out()).not.toContain("\u001b]8;;");
+  });
+
+  it("heads a live terminal with the name in block letters: truecolor with COLORTERM, else 256 colours; never in CI or JSON", async () => {
+    const tty = { tty: true, columns: 90 };
+    const run = async (env: Record<string, string>, argv: string[] = []) => {
+      const h = harness(["hunt", "shop", "--url", "https://shop.example", ...argv], { route: routes(), terminal: tty }, env);
+      await main(h.deps);
+      return h.out();
+    };
+    expect(await run({ COLORTERM: "truecolor" })).toContain("\u001b[38;2;20;230;144m█");
+    const plain256 = await run({});
+    expect(plain256).toContain("\u001b[38;5;42m█");
+    expect(plain256).not.toContain("◆");
+    expect(await run({ CI: "1" })).not.toContain("▀▀▄");
+    expect(await run({ NO_COLOR: "1" })).not.toContain("▀▀▄");
+    expect(await run({}, ["--json"])).not.toContain("▀▀▄");
+    // While the hunt runs the view reads the terminal's width on every tick (a resize re-measures the bottom block).
+    let polls = 0;
+    let reads = 0;
+    const h = harness(["hunt", "shop", "--url", "https://shop.example"], {
+      route: routes((_m, p) => (p === `${HUNT}/s1` ? json(snapshot(polls++ ? "done" : "running")) : undefined)),
+      terminal: tty,
+    });
+    const terminal = h.deps.terminal;
+    h.deps.terminal = () => (reads++, terminal());
+    expect(await main(h.deps)).toBe(0);
+    expect(reads).toBeGreaterThan(2);
+  });
+
+  it("--json follows the hunt in silence and prints its bugs, one JSON document; a busy pool is said on stderr", async () => {
+    let polls = 0;
+    const h = harness(["hunt", "shop", "--url", "https://shop.example", "--json"], {
+      route: routes((_m, p) => (p === `${HUNT}/s1` ? json(snapshot(polls++ ? "error" : "running")) : undefined)),
+      terminal: { tty: true, columns: 80 },
+    });
+    expect(await main(h.deps)).toBe(1);
+    expect(JSON.parse(h.out())).toEqual([
+      { id: "c_1", title: "Coupons stack wrong", severity: "high", videoUrl: "https://pluswithaiusercontent.com/e/v1", steps: ["Apply two"], expected: "Both", actual: "One" },
+    ]);
+    const detached = harness(["hunt", "shop", "--url", "https://shop.example", "--json", "--detach"], { route: routes() });
+    expect(await main(detached.deps)).toBe(0);
+    expect(JSON.parse(detached.out())).toEqual({ sessionId: "s1", status: "running" });
+    const busy = harness(["hunt", "shop", "--url", "https://shop.example", "--json", "--no-wait"], {
+      route: routes((m, p) => (p === HUNT && m === "POST" ? json({ error: "The account's 6 hunting agents are busy." }, 409) : undefined)),
+    });
+    expect(await main(busy.deps)).toBe(2);
+    expect(busy.out()).toBe("");
+    expect(busy.err()).toContain("hunting agents are busy");
+  });
+
+  it("--bug prints one bug in full, or its JSON; an unknown id is a usage error", async () => {
+    const h = harness(["hunt", "shop", "--session", "s1", "--bug", "c_1"], { route: routes() });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toContain("HIGH  Coupons stack wrong");
+    expect(h.out()).toContain("    1. Apply two");
+    expect(h.out()).toContain("  video    https://pluswithaiusercontent.com/e/v1");
+    expect(h.out()).not.toContain("\u001b[");
+    const tty = harness(["hunt", "shop", "--session", "s1", "--bug", "c_1"], { route: routes(), terminal: { tty: true, columns: 80 } });
+    await main(tty.deps);
+    expect(tty.out()).toContain("\u001b[1m\u001b[38;5;203mHIGH");
+    // The number the hunt view shows (#1) works as well as the id.
+    const byNumber = harness(["hunt", "shop", "--session", "s1", "--bug", "1"], { route: routes() });
+    expect(await main(byNumber.deps)).toBe(0);
+    expect(byNumber.out()).toContain("  id       c_1");
+    const j = harness(["hunt", "shop", "--session", "s1", "--bug", "c_1", "--json"], { route: routes() });
+    expect(await main(j.deps)).toBe(0);
+    expect(JSON.parse(j.out())).toEqual({ id: "c_1", title: "Coupons stack wrong", severity: "high", videoUrl: "https://pluswithaiusercontent.com/e/v1", steps: ["Apply two"], expected: "Both", actual: "One" });
+    const missing = harness(["hunt", "shop", "--session", "s1", "--bug", "c_9"], { route: routes() });
+    expect(await main(missing.deps)).toBe(2);
+    expect(missing.err()).toContain("Hunt s1 lists no bug c_9");
+  });
+
+  it("--stop stops the hunt, in text or JSON", async () => {
+    const h = harness(["hunt", "shop", "--stop", "--session", "s1"], { route: routes() });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toBe("Hunt s1: stopped.\n");
+    const j = harness(["hunt", "shop", "--stop", "--session", "s1", "--json"], { route: routes() });
+    expect(await main(j.deps)).toBe(0);
+    expect(JSON.parse(j.out())).toEqual({ sessionId: "s1", status: "stopped" });
+  });
+
+  it("--stop waits for the agents to finish their step, and says so when they take too long", async () => {
+    let polls = 0;
+    const draining = routes((_m, p) =>
+      p === `${HUNT}/s1/stop` ? json({ sessionId: "s1", status: "running" }) : p === `${HUNT}/s1` ? json(snapshot(++polls < 3 ? "running" : "stopped")) : undefined);
+    const h = harness(["hunt", "shop", "--stop", "--session", "s1"], { route: draining });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toBe("Stopping hunt s1: its agents finish their current step…\nHunt s1: stopped.\n");
+    expect(polls).toBe(3);
+    polls = 0;
+    const j = harness(["hunt", "shop", "--stop", "--session", "s1", "--json"], { route: draining });
+    expect(await main(j.deps)).toBe(0);
+    expect(JSON.parse(j.out())).toEqual({ sessionId: "s1", status: "stopped" });
+    const stuck = harness(["hunt", "shop", "--stop", "--session", "s1"], {
+      route: routes((_m, p) => (p === `${HUNT}/s1/stop` ? json({ sessionId: "s1", status: "running" }) : p === `${HUNT}/s1` ? json(snapshot("running")) : undefined)),
+    });
+    expect(await main(stuck.deps)).toBe(4);
+    expect(stuck.out()).toContain("Hunt s1 is still stopping. Check it with: pluswithai hunt shop --session s1");
+  });
+
+  it("hints at the key's access on 403 and at credits on 402", async () => {
+    const forbidden = routes((m, p) => (p.startsWith(HUNT) ? json({ error: "Forbidden" }, 403) : undefined));
+    const h = harness(["hunt", "shop", "--url", "https://shop.example"], { route: forbidden });
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toContain("Agent (write + run) access");
+    const s = harness(["hunt", "shop", "--stop", "--session", "s1"], { route: forbidden });
+    expect(await main(s.deps)).toBe(3);
+    expect(s.err()).toContain("Agent (write + run) access");
+    const broke = harness(["hunt", "shop", "--url", "https://shop.example"], { route: routes((_m, p) => (p === HUNT ? json({ error: "No credits" }, 402) : undefined)) });
+    // No credits ends the hunt like an error (exit 1), not like an API failure.
+    expect(await main(broke.deps)).toBe(1);
+    expect(broke.err()).toContain("out of credits");
   });
 });
