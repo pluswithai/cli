@@ -77,6 +77,38 @@ async function readJson<T>(res: Response, what: string): Promise<T> {
   return body as T;
 }
 
+/** At most this long is waited for a 429's Retry-After before the one retry. */
+export const TOKEN_RETRY_CAP_SECONDS = 30;
+const DEFAULT_RETRY_SECONDS = 5;
+type Sleep = (ms: number) => Promise<void>;
+const realSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function retryAfterSeconds(res: Response): number {
+  const raw = res.headers.get("Retry-After");
+  const n = raw === null ? NaN : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_RETRY_SECONDS;
+}
+
+/**
+ * A token request; on a 429 it waits the server's Retry-After (capped) and
+ * tries once more. Limited twice: an ApiError that says so.
+ */
+async function postToken(doFetch: Fetch, url: string, fields: Record<string, string>, sleep: Sleep): Promise<Response> {
+  const first = await call(doFetch, url, form(fields));
+  if (first.status !== 429) return first;
+  await first.body?.cancel();
+  await sleep(Math.min(retryAfterSeconds(first), TOKEN_RETRY_CAP_SECONDS) * 1000);
+  const second = await call(doFetch, url, form(fields));
+  if (second.status !== 429) return second;
+  await second.body?.cancel();
+  throw new ApiError(
+    `429 The login server is limiting requests from this network. Try again in ${retryAfterSeconds(second)} seconds.`,
+    429,
+    false,
+    retryAfterSeconds(second),
+  );
+}
+
 const form = (fields: Record<string, string>): RequestInit => ({
   method: "POST",
   headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -157,20 +189,27 @@ export async function exchangeCode(
   doFetch: Fetch,
   tokenEndpoint: string,
   p: { clientId: string; code: string; verifier: string; redirectUri: string },
+  sleep: Sleep = realSleep,
 ): Promise<TokenSet> {
-  const res = await call(doFetch, tokenEndpoint, form({
+  const res = await postToken(doFetch, tokenEndpoint, {
     grant_type: "authorization_code",
     code: p.code,
     code_verifier: p.verifier,
     redirect_uri: p.redirectUri,
     client_id: p.clientId,
-  }));
+  }, sleep);
   return tokenSet(await readJson<Partial<TokenSet>>(res, "Finishing the login"), res.status);
 }
 
 /** New tokens, or null when the login is over (refresh token expired, revoked or rotated away). */
-export async function refreshTokens(doFetch: Fetch, tokenEndpoint: string, clientId: string, refreshToken: string): Promise<TokenSet | null> {
-  const res = await call(doFetch, tokenEndpoint, form({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId }));
+export async function refreshTokens(
+  doFetch: Fetch,
+  tokenEndpoint: string,
+  clientId: string,
+  refreshToken: string,
+  sleep: Sleep = realSleep,
+): Promise<TokenSet | null> {
+  const res = await postToken(doFetch, tokenEndpoint, { grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId }, sleep);
   if (res.status === 400 || res.status === 401) {
     await res.body?.cancel();
     return null;

@@ -90,7 +90,7 @@ export async function main(deps: MainDeps): Promise<number> {
     return EXIT.usage;
   }
 
-  const auth: BearerSource = config.login ? new LoginSession(config.login, { fetch: deps.fetch, now: deps.now, store }) : apiKeyAuth(config.apiKey);
+  const auth: BearerSource = config.login ? new LoginSession(config.login, { fetch: deps.fetch, now: deps.now, store, sleep: deps.sleep }) : apiKeyAuth(config.apiKey);
   const client = new Client({ apiUrl: config.apiUrl, auth, fetch: deps.fetch });
   const print = (json: boolean, value: unknown, text: string) => deps.stdout(line(json ? JSON.stringify(value, null, 2) : text));
 
@@ -265,7 +265,7 @@ async function loginCommand(deps: MainDeps, store: CredentialStore, command: Ext
   }
   try {
     const creds = await login(
-      { fetch: deps.fetch, now: deps.now, log: (t) => deps.stderr(line(t)), openBrowser: deps.openBrowser, callbackServer: deps.callbackServer, store },
+      { fetch: deps.fetch, now: deps.now, log: (t) => deps.stderr(line(t)), openBrowser: deps.openBrowser, callbackServer: deps.callbackServer, store, sleep: deps.sleep },
       { apiUrl, browser: command.browser, timeoutMs: LOGIN_TIMEOUT_MS },
     );
     const who = `account ${creds.account.userId}${creds.account.email ? ` (${creds.account.email})` : ""}`;

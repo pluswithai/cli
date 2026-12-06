@@ -18,6 +18,8 @@ export interface SessionDeps {
   fetch: typeof fetch;
   now(): number;
   store: CredentialStore;
+  /** Waits out a token endpoint's 429 (Retry-After); real time when absent. */
+  sleep?(ms: number): Promise<void>;
 }
 
 export class LoginSession implements BearerSource {
@@ -58,7 +60,7 @@ export class LoginSession implements BearerSource {
       this.creds = onDisk;
       if (this.fresh(onDisk)) return true;
     }
-    const tokens = await refreshTokens(this.deps.fetch, this.creds.tokenEndpoint, this.creds.clientId, this.creds.refreshToken);
+    const tokens = await refreshTokens(this.deps.fetch, this.creds.tokenEndpoint, this.creds.clientId, this.creds.refreshToken, this.deps.sleep);
     if (!tokens) return false;
     const now = this.deps.now();
     this.creds = {

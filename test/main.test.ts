@@ -836,4 +836,24 @@ describe("main — login, logout and the stored login", () => {
     expect(h.err()).toContain("error: The open trial is full for today. Try again tomorrow.");
     expect(h.disk[CREDS_FILE]).toBeUndefined();
   });
+
+  it("login: a token endpoint limited once is waited out (Retry-After) and the login finishes", async () => {
+    const auth = fakeAuthServer({ anyLoopbackPort: true, tokenLimited: 1 });
+    const h = harness(["login"], { auth, callback: approving(auth) }, NO_KEY);
+    const start = h.deps.now();
+    expect(await main(h.deps)).toBe(0);
+    expect(h.deps.now() - start).toBe(7000);
+    expect(auth.st.limited).toBe(1);
+  });
+
+  it("a refresh limited twice: says the server is limiting this network, exit 3, the login kept", async () => {
+    const state = await loggedIn();
+    state.disk[CREDS_FILE] = JSON.stringify({ ...JSON.parse(state.disk[CREDS_FILE]!), expiresAt: 0 });
+    const limitedAuth = fakeAuthServer({ anyLoopbackPort: true, tokenLimited: 2 });
+    const h = harness(["projects"], { auth: limitedAuth }, NO_KEY);
+    Object.assign(h.disk, state.disk);
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toBe("error: 429 The login server is limiting requests from this network. Try again in 7 seconds.\n");
+    expect(h.disk[CREDS_FILE]).toBe(state.disk[CREDS_FILE]);
+  });
 });

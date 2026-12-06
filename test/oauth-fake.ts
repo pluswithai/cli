@@ -18,6 +18,8 @@ export interface FakeAuthOptions {
   expiresIn?: number;
   /** What /me says the account's email is. */
   email?: string;
+  /** Answer this many token requests with 429 (Retry-After: 7) before serving them. */
+  tokenLimited?: number;
 }
 
 const json = (body: unknown, status = 200) =>
@@ -36,6 +38,8 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
     refreshes: 0,
     revoked: [] as Array<Record<string, string>>,
     n: 0,
+    /** 429s answered so far. */
+    limited: 0,
   };
 
   const portless = (uri: string) => {
@@ -86,6 +90,10 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
       return json({ client_id: id }, 201);
     }
     if (path === "/oauth/authorize" && method === "GET") return undefined; // needs the query: see authorize()
+    if (path === "/oauth/token" && method === "POST" && (opts.tokenLimited ?? 0) > st.limited) {
+      st.limited++;
+      return new Response(JSON.stringify({ error: "slow_down" }), { status: 429, headers: { "Retry-After": "7" } });
+    }
     if (path === "/oauth/token" && method === "POST") {
       const p = Object.fromEntries(new URLSearchParams(String(init?.body)));
       if (p.grant_type === "authorization_code") {

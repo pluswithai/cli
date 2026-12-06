@@ -159,7 +159,7 @@ describe("transport errors", () => {
     const tok = (r: Response) => exchangeCode(fetchOf(() => r), META.token_endpoint, { clientId: "c", code: "x", verifier: "v", redirectUri: "r" });
     await expect(tok(text("<html>", 502))).rejects.toMatchObject({ message: "502 Finishing the login failed", transient: true });
     await expect(tok(json({ error: "invalid_grant" }, 400))).rejects.toMatchObject({ message: "400 Finishing the login failed: invalid_grant", transient: false });
-    await expect(tok(json({}, 429))).rejects.toMatchObject({ message: "429 Finishing the login failed", transient: true });
+    await expect(registerClient(fetchOf(() => json({}, 429)), META, [])).rejects.toMatchObject({ message: "429 Registering the CLI failed", transient: true });
     await expect(tok(text('"just a string"'))).rejects.toThrow("200 Finishing the login failed");
     await expect(tok(text("null"))).rejects.toThrow("200 Finishing the login failed");
     await expect(tok(json({ access_token: "a" }))).rejects.toThrow("200 The server's token answer has no tokens");
@@ -193,6 +193,28 @@ describe("tokens", () => {
     expect(await refreshTokens(fetchOf(() => json({ error: "invalid_grant" }, 400)), "http://a/token", "c", "r1")).toBeNull();
     expect(await refreshTokens(fetchOf(() => new Response(null, { status: 401 })), "http://a/token", "c", "r1")).toBeNull();
     await expect(refreshTokens(fetchOf(() => json({}, 500)), "http://a/token", "c", "r1")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("a 429 from the token endpoint: waits Retry-After (capped at 30 s, 5 s when absent or unreadable) once, then retries once", async () => {
+    for (const [header, waited] of [["2", 2000], ["100", 30_000], [null, 5000], ["soon", 5000]] as const) {
+      const slept: number[] = [];
+      let calls = 0;
+      const f = fetchOf(() => (++calls === 1 ? new Response("{}", { status: 429, headers: header === null ? {} : { "Retry-After": header } }) : json({ access_token: "a", refresh_token: "r" })));
+      expect((await refreshTokens(f, "http://a/token", "c", "r1", async (ms) => { slept.push(ms); }))!.access_token).toBe("a");
+      expect(slept).toEqual([waited]);
+      expect(calls).toBe(2);
+    }
+  });
+
+  it("limited twice: a clear 429 error with the server's wait; the exchange behaves the same; real sleep by default", async () => {
+    const limited = () => fetchOf(() => new Response(null, { status: 429, headers: { "Retry-After": "0" } }));
+    await expect(refreshTokens(limited(), "http://a/token", "c", "r1")).rejects.toMatchObject({
+      status: 429,
+      transient: false,
+      retryAfterSeconds: 0,
+      message: "429 The login server is limiting requests from this network. Try again in 0 seconds.",
+    });
+    await expect(exchangeCode(limited(), "http://a/token", { clientId: "c", code: "k", verifier: "v", redirectUri: "r" }, async () => {})).rejects.toMatchObject({ status: 429 });
   });
 
   it("revocation: true only on 200, never throws", async () => {

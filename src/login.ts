@@ -46,6 +46,8 @@ export interface LoginDeps {
   callbackServer(): Promise<CallbackServer>;
   store: CredentialStore;
   random?: (n: number) => Uint8Array;
+  /** Waits out a token endpoint's 429 (Retry-After); real time when absent. */
+  sleep?(ms: number): Promise<void>;
 }
 
 /** A login that did not finish; exitCode follows SPEC.md §3 (1 refused, 4 timed out). */
@@ -128,7 +130,7 @@ export async function login(deps: LoginDeps, opts: { apiUrl: string; browser: bo
     const verdict = callbackVerdict(query, state, meta.issuer);
     if ("error" in verdict) throw verdict.error;
 
-    const tokens = await exchangeCode(deps.fetch, meta.token_endpoint, { clientId, code: verdict.code, verifier, redirectUri: server.redirectUri });
+    const tokens = await exchangeCode(deps.fetch, meta.token_endpoint, { clientId, code: verdict.code, verifier, redirectUri: server.redirectUri }, deps.sleep);
     const me = await new Client({ apiUrl: opts.apiUrl, auth: apiKeyAuth(tokens.access_token), fetch: deps.fetch }).me();
     const now = deps.now();
     const credentials: Credentials = {
