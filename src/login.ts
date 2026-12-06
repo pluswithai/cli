@@ -26,8 +26,15 @@ export interface CallbackServer {
   /** http://127.0.0.1:<port>/callback */
   readonly redirectUri: string;
   /** The query of the first visit to the callback path; null after timeoutMs. */
-  wait(timeoutMs: number, reply: (query: URLSearchParams) => { ok: boolean; message: string }): Promise<URLSearchParams | null>;
+  wait(timeoutMs: number, reply: (query: URLSearchParams) => CallbackReply): Promise<URLSearchParams | null>;
   close(): Promise<void>;
+}
+
+/** The page the browser gets from the listener, or `redirect`: send it on to that page instead. */
+export interface CallbackReply {
+  ok: boolean;
+  message: string;
+  redirect?: string;
 }
 
 export interface LoginDeps {
@@ -52,17 +59,42 @@ export class LoginError extends Error {
   }
 }
 
-type Verdict = { code: string } | { error: LoginError };
+type Verdict = { code: string } | { error: LoginError; next?: string };
 
-/** What the browser brought back: a code for this very login, or why not. */
+/** Why the server turned a sign-in away (its `pwai_reason`), in the CLI's words. */
+export const TURNED_AWAY: Record<string, string> = {
+  waitlist: "Your account is on the waitlist; we will email you when it opens.",
+  trial_full: "The open trial is full for today. Try again tomorrow.",
+  dev_only: "This server only admits invited addresses.",
+};
+
+/** An http(s) URL, or undefined. */
+function webPage(raw: string | null): string | undefined {
+  try {
+    const url = new URL(String(raw));
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the browser brought back: a code for this very login, or why not.
+ * Only an answer that matches this login's state and the server's issuer may
+ * send the browser on (`next`: the server's `error_uri`, e.g. the waitlist page).
+ */
 export function callbackVerdict(q: URLSearchParams, state: string, issuer: string): Verdict {
   const again = 'Run "pluswithai login" again.';
   if (q.get("state") !== state) return { error: new LoginError(`The browser's answer does not belong to this login. ${again}`, 1) };
   const iss = q.get("iss");
   if (iss !== null && iss !== issuer) return { error: new LoginError(`The answer came from ${iss}, not ${issuer}. ${again}`, 1) };
   const error = q.get("error");
-  if (error === "access_denied") return { error: new LoginError("Login cancelled in the browser.", 1) };
-  if (error !== null) return { error: new LoginError(`Login failed: ${q.get("error_description") || error}. ${again}`, 1) };
+  const next = webPage(q.get("error_uri"));
+  const reason = q.get("pwai_reason");
+  const turnedAway = reason !== null && Object.hasOwn(TURNED_AWAY, reason) ? TURNED_AWAY[reason] : undefined;
+  if (error === "access_denied" && turnedAway) return { error: new LoginError(turnedAway, 1), next };
+  if (error === "access_denied") return { error: new LoginError("Login cancelled in the browser.", 1), next };
+  if (error !== null) return { error: new LoginError(`Login failed: ${q.get("error_description") || error}. ${again}`, 1), next };
   const code = q.get("code");
   if (!code) return { error: new LoginError(`The browser came back without a code. ${again}`, 1) };
   return { code };
@@ -89,9 +121,8 @@ export async function login(deps: LoginDeps, opts: { apiUrl: string; browser: bo
 
     const query = await server.wait(opts.timeoutMs, (q) => {
       const v = callbackVerdict(q, state, meta.issuer);
-      return "code" in v
-        ? { ok: true, message: "You are logged in to the Pluswithai CLI. You can close this tab." }
-        : { ok: false, message: `${v.error.message} You can close this tab.` };
+      if ("code" in v) return { ok: true, message: "You are logged in to the Pluswithai CLI. You can close this tab." };
+      return { ok: false, message: `${v.error.message} You can close this tab.`, ...(v.next ? { redirect: v.next } : {}) };
     });
     if (!query) throw new LoginError('Timed out waiting for the browser. Run "pluswithai login" again.', 4);
     const verdict = callbackVerdict(query, state, meta.issuer);

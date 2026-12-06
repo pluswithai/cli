@@ -322,6 +322,16 @@ describe("loopback listener", () => {
     await expect(fetch(server.redirectUri)).rejects.toThrow();
   });
 
+  it("a reply with a redirect sends the browser on (302) instead of a page", async () => {
+    const server = await startCallbackServer();
+    const waiting = server.wait(10_000, () => ({ ok: false, message: "on the waitlist", redirect: "http://app.test/waitlist?email=a%40b.c" }));
+    const res = await fetch(`${server.redirectUri}?error=access_denied`, { redirect: "manual" });
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("http://app.test/waitlist?email=a%40b.c");
+    await waiting;
+    await server.close();
+  });
+
   it("a refused answer gets a 400 page; no visit at all times out with null", async () => {
     const server = await startCallbackServer();
     const waiting = server.wait(10_000, () => ({ ok: false, message: "cancelled" }));

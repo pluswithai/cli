@@ -39,9 +39,14 @@ export async function startCallbackServer(): Promise<CallbackServer> {
             res.writeHead(404, { Connection: "close" }).end();
             return;
           }
-          const { ok, message } = reply(url.searchParams);
-          res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
-          res.end(callbackPage(ok, message));
+          const { ok, message, redirect } = reply(url.searchParams);
+          if (redirect) {
+            // The server's page for this outcome (e.g. the waitlist): the person sees it as if the CLI were not there.
+            res.writeHead(302, { Location: redirect, "Cache-Control": "no-store", Connection: "close" }).end();
+          } else {
+            res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+            res.end(callbackPage(ok, message));
+          }
           clearTimeout(timer);
           resolve(url.searchParams);
         });

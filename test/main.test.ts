@@ -825,4 +825,15 @@ describe("main — login, logout and the stored login", () => {
     await main(whoJson.deps);
     expect(JSON.parse(whoJson.out())).toMatchObject({ email: "me@example.com", auth: "login" });
   });
+
+  it("login turned away by the beta (open trial full): exit 1 with its reason, nothing saved", async () => {
+    const auth = fakeAuthServer({ anyLoopbackPort: true });
+    const h = harness(["login"], {
+      auth,
+      callback: (u) => ({ error: "access_denied", pwai_reason: "trial_full", error_description: "x", state: u.searchParams.get("state")!, iss: API }),
+    }, NO_KEY);
+    expect(await main(h.deps)).toBe(1);
+    expect(h.err()).toContain("error: The open trial is full for today. Try again tomorrow.");
+    expect(h.disk[CREDS_FILE]).toBeUndefined();
+  });
 });

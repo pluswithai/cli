@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { callbackVerdict, login, LoginError, logout, type CallbackServer, type LoginDeps } from "../src/login.js";
+import { callbackVerdict, login, LoginError, logout, TURNED_AWAY, type CallbackServer, type LoginDeps } from "../src/login.js";
 import { credentialStore, type Credentials } from "../src/credentials.js";
 import { API, fakeAuthServer, type FakeAuthOptions } from "./oauth-fake.js";
 
@@ -71,6 +71,30 @@ describe("callbackVerdict", () => {
     const v = callbackVerdict(q(fields), "s", API);
     expect("error" in v && v.error).toBeInstanceOf(LoginError);
     expect("error" in v && v.error.message).toMatch(message);
+  });
+
+  it.each([
+    ["waitlist", "Your account is on the waitlist; we will email you when it opens."],
+    ["trial_full", "The open trial is full for today. Try again tomorrow."],
+    ["dev_only", "This server only admits invited addresses."],
+  ])("a sign-in turned away (%s) says why, and sends the browser on to the server's page", (reason, message) => {
+    const v = callbackVerdict(q({ error: "access_denied", pwai_reason: reason, error_uri: "http://app.test/waitlist?email=a%40b.c", state: "s", iss: API }), "s", API);
+    expect("error" in v && v.error.message).toBe(message);
+    expect("error" in v && v.error.exitCode).toBe(1);
+    expect("error" in v && v.next).toBe("http://app.test/waitlist?email=a%40b.c");
+    expect(TURNED_AWAY[reason]).toBe(message);
+  });
+
+  it("an unknown reason is a plain refusal; only http(s) pages are followed, and never for a foreign state", () => {
+    const v = callbackVerdict(q({ error: "access_denied", pwai_reason: "toString", error_uri: "javascript:alert(1)", state: "s" }), "s", API);
+    expect("error" in v && v.error.message).toBe("Login cancelled in the browser.");
+    expect("error" in v && v.next).toBeUndefined();
+    const garbage = callbackVerdict(q({ error: "server_error", error_uri: "::", state: "s" }), "s", API);
+    expect("error" in garbage && garbage.next).toBeUndefined();
+    const other = callbackVerdict(q({ error: "server_error", error_uri: "https://app.test/help", state: "s" }), "s", API);
+    expect("error" in other && other.next).toBe("https://app.test/help");
+    const forged = callbackVerdict(q({ error: "access_denied", pwai_reason: "waitlist", error_uri: "https://evil.test/", state: "x" }), "s", API);
+    expect("error" in forged && forged.next).toBeUndefined();
   });
 
   it("takes the code, with or without iss", () => {
@@ -167,6 +191,15 @@ describe("login", () => {
     const forged = harness({ browser: (u, s) => ({ code: s.approve(u), state: "forged" }) });
     await expect(go(forged)).rejects.toThrow(/does not belong to this login/);
     expect(forged.server.st.n).toBe(1);
+  });
+
+  it("turned away by the waitlist: stops at once (exit 1) with its reason, and the browser goes on to the waitlist page", async () => {
+    const page = "http://app.test/waitlist?email=new%40example.com";
+    const h = harness({ browser: (u) => ({ error: "access_denied", pwai_reason: "waitlist", error_uri: page, state: u.searchParams.get("state")!, iss: API }) });
+    await expect(go(h)).rejects.toMatchObject({ exitCode: 1, message: "Your account is on the waitlist; we will email you when it opens." });
+    expect(h.replies[0]).toEqual({ ok: false, message: "Your account is on the waitlist; we will email you when it opens. You can close this tab.", redirect: page });
+    expect(h.disk).toEqual({});
+    expect(h.closed()).toBe(1);
   });
 
   it("a code the server refuses is an API error", async () => {
