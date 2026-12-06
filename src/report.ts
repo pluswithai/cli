@@ -218,6 +218,8 @@ export function runsText(project: string, runs: RunResult[]): string {
   ]);
 }
 
-export function whoamiText(me: Pick<Me, "userId" | "email">, apiUrl: string): string {
-  return `Authenticated with an API key as account ${me.userId}${me.email ? ` (${me.email})` : ""}\nAPI: ${apiUrl}`;
+/** `loginFile`: the saved login authenticated; null: PLUSWITHAI_API_KEY did. */
+export function whoamiText(me: Pick<Me, "userId" | "email">, apiUrl: string, loginFile: string | null = null): string {
+  const how = loginFile ? 'Logged in (pluswithai login)' : "Authenticated with an API key (PLUSWITHAI_API_KEY)";
+  return `${how} as account ${me.userId}${me.email ? ` (${me.email})` : ""}\nAPI: ${apiUrl}${loginFile ? `\nLogin saved in: ${loginFile}` : ""}`;
 }

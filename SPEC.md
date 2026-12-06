@@ -15,6 +15,7 @@ bridge to Pluswithai's MCP server (`pluswithai mcp`).
 | Runtime deps | **None** | The CLI handles an API key; every dependency is supply-chain surface. Node ≥ 18 has `fetch`, `node:util` `parseArgs`, `AbortSignal.timeout`. |
 | Node | **≥ 18.3** | First release with both global `fetch` and `node:util` `parseArgs` (verified on 18.20). |
 | API key | **Only from `PLUSWITHAI_API_KEY`** | A `--api-key` flag leaks into shell history and `ps`. Never printed; redacted from every error message. |
+| Browser login | **`pluswithai login`: the backend's OAuth 2.1 server** (the one MCP clients use) | Public client, PKCE S256, loopback redirect on a random port (RFC 8252), state + `iss` checked. Saved 0600 in `$XDG_CONFIG_HOME/pluswithai/credentials.json`. Used only when `PLUSWITHAI_API_KEY` is not set: the key always wins. |
 | Tests | Vitest, **100 % lines/branches/functions/statements**, enforced in config | Every I/O edge (fetch, env, clock, stdout, files) is injected, so everything is testable without a network. |
 
 ## 2. Commands
@@ -28,6 +29,8 @@ pluswithai pull     --project <name> [--dir <path>] [--json]
 pluswithai projects [--json]
 pluswithai tests    --project <name> [--json]
 pluswithai runs     --project <name> [--limit <n>] [--json]
+pluswithai login    [--no-browser] [--api-url <url>]
+pluswithai logout
 pluswithai whoami   [--json]
 pluswithai mcp      [--api-url <url>]
 pluswithai --help | -h        pluswithai <command> --help
@@ -87,7 +90,33 @@ default `https://pluswithai.com`). Flags beat env; env beats defaults.
 ### 2.2 Read commands
 
 `projects`, `tests`, `runs`, `whoami` print a small table / list (or JSON with
-`--json`). `runs --limit` defaults to 10, range 1–100.
+`--json`). `runs --limit` defaults to 10, range 1–100. `whoami` also says how
+the CLI is authenticated (`"auth": "api-key" | "login"` in JSON).
+
+### 2.4 `login` and `logout`
+
+1. `GET <api>/.well-known/oauth-authorization-server` (RFC 8414); S256 required.
+2. Reuse the client id saved by an earlier login to the same API when
+   `/oauth/authorize` still accepts it (checked without following the
+   redirect); otherwise register a public client (RFC 7591, `token_endpoint_auth_method: none`)
+   named "Pluswithai CLI" with `http://127.0.0.1/callback` (any port, RFC 8252
+   §7.3) and the exact port, for servers that match exactly.
+3. Listen once on `127.0.0.1:<random port>/callback`; open the browser
+   (`$BROWSER`, `open`, `start`, `xdg-open`; `--no-browser` only prints the URL);
+   wait up to 5 minutes (exit 4 after).
+4. Check `state` and, when present, `iss` (RFC 9207); `access_denied` → exit 1.
+5. Exchange the code with the PKCE verifier; `GET /me` names the account; save
+   `{ apiUrl, clientId, accessToken, refreshToken, expiresAt, scope,
+   tokenEndpoint, revocationEndpoint, account }` 0600 (folder 0700), written
+   aside and renamed.
+6. Every other command, when `PLUSWITHAI_API_KEY` is **not** set, uses the
+   login: its API unless another is asked for (exit 2: log in to that one).
+   The token is refreshed 60 s before expiry, or once after a 401; refreshes
+   never overlap, and the file is re-read first (another process may have
+   rotated the refresh token). A failed refresh → "Run pluswithai login again".
+7. `logout` revokes (RFC 7009) when the metadata lists a
+   `revocation_endpoint`, then deletes the file; otherwise it only deletes the
+   file and says how to disconnect the app.
 
 ## 3. Exit codes
 
@@ -108,7 +137,8 @@ answer for the developer wins.
   `401 Invalid or revoked API key`.
 - 401 adds a hint: "Check PLUSWITHAI_API_KEY (create one under Integrations →
   API keys)". 403 on `run` adds "This key needs the CI (read + run) access".
-- The key value is replaced by `pwai_…` in any message before printing.
+- The key value is replaced by `pwai_…` in any message before printing; login
+  tokens likewise (`pwao_…`, `pwar_…`).
 - A key not starting with `pwai_` is a configuration error (exit 2), caught
   before any request.
 
@@ -118,7 +148,12 @@ answer for the developer wins.
 src/
   args.ts      argv → command (pure)
   config.ts    flags + env → config (pure)
-  client.ts    REST client over an injected fetch
+  client.ts    REST client over an injected fetch and a bearer source
+  credentials.ts  where the login is saved, and reading/writing it
+  oauth.ts     OAuth client: discovery, registration, PKCE, tokens, revocation
+  session.ts   the saved login as a bearer source (refresh + save)
+  login.ts     login / logout flows
+  loopback.ts  the 127.0.0.1 listener and opening the browser
   run.ts       start → poll → results (injected clock/sleep)
   report.ts    text, Markdown, JUnit, JSON renderers (pure)
   main.ts      wires everything; returns the exit code

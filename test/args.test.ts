@@ -139,13 +139,25 @@ describe("parseCommand — read commands", () => {
       kind: "whoami", global: { apiUrl: "https://x.example" }, json: false,
     });
   });
+  it("login: the browser by default, --no-browser, --api-url; logout takes nothing", () => {
+    expect(parseCommand(["login"])).toEqual({ kind: "login", global: {}, browser: true });
+    expect(parseCommand(["login", "--no-browser", "--api-url", "http://localhost:8815"])).toEqual({
+      kind: "login", global: { apiUrl: "http://localhost:8815" }, browser: false,
+    });
+    expect(parseCommand(["login", "--help"])).toEqual({ kind: "help", topic: "login" });
+    expect(() => parseCommand(["login", "--json"])).toThrow(UsageError);
+    expect(parseCommand(["logout"])).toEqual({ kind: "logout" });
+    expect(parseCommand(["logout", "-h"])).toEqual({ kind: "help", topic: "logout" });
+    expect(() => parseCommand(["logout", "--api-url", "http://x"])).toThrow(UsageError);
+  });
 });
 
 describe("helpText", () => {
   it("lists every command in the general help", () => {
     const text = helpText();
-    for (const cmd of ["run", "projects", "tests", "runs", "whoami", "mcp"]) expect(text).toContain(cmd);
+    for (const cmd of ["run", "projects", "tests", "runs", "login", "logout", "whoami", "mcp"]) expect(text).toContain(cmd);
     expect(text).toContain("PLUSWITHAI_API_KEY");
+    expect(text).toContain("pluswithai login");
   });
 
   it("documents each command's flags and exit codes for run", () => {
@@ -158,6 +170,10 @@ describe("helpText", () => {
     expect(helpText("projects")).toContain("--json");
     expect(helpText("whoami")).toContain("--json");
     expect(helpText("mcp")).toMatch(/stdio/);
+    expect(helpText("login")).toContain("--no-browser");
+    expect(helpText("login")).toContain("credentials.json");
+    expect(helpText("login")).toContain("%APPDATA%\\pluswithai");
+    expect(helpText("logout")).toContain("Does not touch PLUSWITHAI_API_KEY");
   });
 });
 

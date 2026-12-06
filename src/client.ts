@@ -153,9 +153,33 @@ export class ApiError extends Error {
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ERROR_TEXT = 200;
 
+/** Where a request's bearer comes from: an API key, or the login `pluswithai login` stored. */
+export interface BearerSource {
+  /** The bearer for the next request. Throws an ApiError when there is none to give. */
+  token(): Promise<string>;
+  /** After a 401: get a new token. False when that is not possible (log in again). */
+  renew?(): Promise<boolean>;
+}
+
+export const apiKeyAuth = (apiKey: string): BearerSource => ({ token: async () => apiKey });
+
+/** One request with the source's bearer; on a 401 the source may renew it once, and the request is sent again. */
+export async function fetchWithBearer(
+  doFetch: typeof fetch,
+  auth: BearerSource,
+  url: string,
+  init: RequestInit & { headers: Record<string, string> },
+): Promise<Response> {
+  const send = async () => doFetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${await auth.token()}` } });
+  const res = await send();
+  if (res.status !== 401 || !auth.renew || !(await auth.renew())) return res;
+  await res.body?.cancel();
+  return send();
+}
+
 export interface ClientOptions {
   apiUrl: string;
-  apiKey: string;
+  auth: BearerSource;
   fetch: typeof fetch;
 }
 
@@ -221,7 +245,6 @@ export class Client {
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const host = new URL(this.opts.apiUrl).host;
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.opts.apiKey}`,
       Accept: "application/json",
       "User-Agent": `pluswithai-cli/${VERSION}`,
     };
@@ -231,13 +254,15 @@ export class Client {
     const doFetch = this.opts.fetch;
     let res: Response;
     try {
-      res = await doFetch(`${this.opts.apiUrl}${path}`, {
+      res = await fetchWithBearer(doFetch, this.opts.auth, `${this.opts.apiUrl}${path}`, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (e) {
+      // The login could not give a token (expired, or its refresh failed): already a clean message.
+      if (e instanceof ApiError) throw e;
       const name = (e as { name?: unknown } | null)?.name;
       const reason = name === "TimeoutError" || name === "AbortError" ? "timed out" : e instanceof Error ? e.message : String(e);
       throw new ApiError(this.clean(`Could not reach ${host}: ${reason}`), 0, true);
@@ -270,6 +295,6 @@ export class Client {
   }
 
   private clean(message: string): string {
-    return redact(message, this.opts.apiKey);
+    return redact(message);
   }
 }

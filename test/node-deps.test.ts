@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -161,5 +161,35 @@ describe("nodeDeps — hunt wiring", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     stop();
     expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});
+
+describe("nodeDeps — login", () => {
+  it("keeps the login under XDG_CONFIG_HOME", () => {
+    expect(nodeDeps({ argv: [], env: { XDG_CONFIG_HOME: "/xdg" } }).credentialsFile).toBe("/xdg/pluswithai/credentials.json");
+  });
+
+  it("writes the login readable by its owner only (0600, folder 0700), replacing the file whole", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pwai-creds-"));
+    const file = join(dir, "pluswithai", "credentials.json");
+    const deps = nodeDeps({ argv: [], env: {} });
+    await deps.writePrivate(file, "{}");
+    await deps.writePrivate(file, '{"a":1}');
+    expect(readFileSync(file, "utf8")).toBe('{"a":1}');
+    if (process.platform !== "win32") {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir, "pluswithai")).mode & 0o777).toBe(0o700);
+    }
+  });
+
+  it("opens the browser with $BROWSER (here a command that does nothing), false when it cannot start", async () => {
+    expect(await nodeDeps({ argv: [], env: { BROWSER: "true" } }).openBrowser("http://127.0.0.1:1/x")).toBe(true);
+    expect(await nodeDeps({ argv: [], env: { BROWSER: "pwai-no-such-browser-xyz" } }).openBrowser("http://x")).toBe(false);
+  });
+
+  it("starts the loopback listener", async () => {
+    const server = await nodeDeps({ argv: [], env: {} }).callbackServer();
+    expect(server.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    await server.close();
   });
 });

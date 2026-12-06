@@ -242,9 +242,12 @@ describe("tables for read commands", () => {
 
   it("whoami", () => {
     expect(whoamiText({ userId: "u1", email: null }, "https://api.pluswithai.com")).toBe(
-      "Authenticated with an API key as account u1\nAPI: https://api.pluswithai.com",
+      "Authenticated with an API key (PLUSWITHAI_API_KEY) as account u1\nAPI: https://api.pluswithai.com",
     );
     expect(whoamiText({ userId: "u1", email: "a@b.c" }, "https://x")).toContain("account u1 (a@b.c)");
+    expect(whoamiText({ userId: "u1", email: null }, "https://x", "/cfg/credentials.json")).toBe(
+      "Logged in (pluswithai login) as account u1\nAPI: https://x\nLogin saved in: /cfg/credentials.json",
+    );
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, Client } from "../src/client.js";
+import { ApiError, apiKeyAuth, Client } from "../src/client.js";
 import { run } from "./fixtures.js";
 import { VERSION } from "../src/version.js";
 
@@ -14,7 +14,7 @@ function client(handler: Handler) {
     calls.push(call);
     return handler(call.url, call.init);
   });
-  return { c: new Client({ apiUrl: "https://api.example", apiKey: KEY, fetch: fetchFn as unknown as typeof fetch }), calls };
+  return { c: new Client({ apiUrl: "https://api.example", auth: apiKeyAuth(KEY), fetch: fetchFn as unknown as typeof fetch }), calls };
 }
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>

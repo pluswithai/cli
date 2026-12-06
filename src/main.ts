@@ -4,8 +4,11 @@
  * so this whole file is tested without a network or a real process.
  */
 import { helpText, parseCommand, UsageError, type Command } from "./args.js";
-import { ApiError, Client } from "./client.js";
-import { ConfigError, redact, resolveConfig, type Config, type Env } from "./config.js";
+import { ApiError, apiKeyAuth, Client, type BearerSource } from "./client.js";
+import { ConfigError, hasApiKey, redact, resolveApiUrl, resolveConfig, type Config, type Env } from "./config.js";
+import { credentialStore, type CredentialIo, type CredentialStore } from "./credentials.js";
+import { login, LOGIN_TIMEOUT_MS, LoginError, logout, type CallbackServer } from "./login.js";
+import { LoginSession } from "./session.js";
 import {
   annotations,
   junitXml,
@@ -27,7 +30,11 @@ import { runMcpProxy } from "./mcp-proxy.js";
 import { defaultDir, LocalSetupError, pullProject, testLocally, type LocalDeps } from "./local.js";
 import { VERSION } from "./version.js";
 
-export interface MainDeps extends Omit<LocalDeps, "log"> {
+export interface MainDeps extends Omit<LocalDeps, "log">, CredentialIo {
+  /** Where "pluswithai login" keeps its login (credentialsPath). */
+  credentialsFile: string;
+  openBrowser(url: string): Promise<boolean>;
+  callbackServer(): Promise<CallbackServer>;
   argv: string[];
   env: Env;
   fetch: typeof fetch;
@@ -70,22 +77,29 @@ export async function main(deps: MainDeps): Promise<number> {
     return EXIT.ok;
   }
 
+  const store = credentialStore(deps.credentialsFile, deps);
+  if (command.kind === "login") return loginCommand(deps, store, command);
+  if (command.kind === "logout") return logoutCommand(deps, store);
+
   let config: Config;
   try {
-    config = resolveConfig(command.global, deps.env);
+    // The key wins: with it set, the stored login is not even read.
+    config = resolveConfig(command.global, deps.env, hasApiKey(deps.env) ? null : await store.read());
   } catch (e) {
     deps.stderr(line(`error: ${(e as ConfigError).message}`));
     return EXIT.usage;
   }
 
-  const client = new Client({ apiUrl: config.apiUrl, apiKey: config.apiKey, fetch: deps.fetch });
+  const auth: BearerSource = config.login ? new LoginSession(config.login, { fetch: deps.fetch, now: deps.now, store }) : apiKeyAuth(config.apiKey);
+  const client = new Client({ apiUrl: config.apiUrl, auth, fetch: deps.fetch });
   const print = (json: boolean, value: unknown, text: string) => deps.stdout(line(json ? JSON.stringify(value, null, 2) : text));
 
   try {
     switch (command.kind) {
       case "whoami": {
         const me = await client.me();
-        print(command.json, me, whoamiText(me, config.apiUrl));
+        const via = config.login ? "login" : "api-key";
+        print(command.json, { ...me, auth: via, apiUrl: config.apiUrl }, whoamiText(me, config.apiUrl, config.login ? store.path : null));
         return EXIT.ok;
       }
       case "projects": {
@@ -149,7 +163,8 @@ export async function main(deps: MainDeps): Promise<number> {
         deps.stderr(line(`Pluswithai MCP proxy → ${config.apiUrl}/mcp`));
         return await runMcpProxy({
           apiUrl: config.apiUrl,
-          apiKey: config.apiKey,
+          auth,
+          unauthorizedHint: unauthorizedHint(config),
           fetch: deps.fetch,
           write: (text) => deps.stdout(line(text)),
           log: (text) => deps.stderr(line(text)),
@@ -167,7 +182,7 @@ export async function main(deps: MainDeps): Promise<number> {
     }
     if (e instanceof ApiError) {
       deps.stderr(line(`error: ${e.message}`));
-      const hint = hintFor(e, command);
+      const hint = hintFor(e, command, config);
       if (hint) deps.stderr(line(hint));
       // No credits is the hunt's own failure, not the API's: the same exit as a hunt that ended in error.
       return e.status === 402 && command.kind === "hunt" ? HUNT_EXIT.failed : EXIT.api;
@@ -177,8 +192,11 @@ export async function main(deps: MainDeps): Promise<number> {
   }
 }
 
-function hintFor(e: ApiError, command: Command): string | null {
-  if (e.status === 401) return "Check PLUSWITHAI_API_KEY (create one on the app's API keys page).";
+const unauthorizedHint = (config: Config) =>
+  config.login ? 'Run "pluswithai login" again.' : "Check PLUSWITHAI_API_KEY (create one on the app's API keys page).";
+
+function hintFor(e: ApiError, command: Command, config: Config): string | null {
+  if (e.status === 401) return unauthorizedHint(config);
   if (e.status === 403 && (command.kind === "hunt" || command.kind === "hunt-stop" || command.kind === "hunt-bug")) return "Starting a hunt needs a key with Agent (write + run) access, and a plan with bug hunts.";
   if (e.status === 402 && command.kind === "hunt") return "The account is out of credits.";
   if (e.status === 403 && command.kind === "run") return "Starting runs needs a key with CI / CLI (read + run) access.";
@@ -235,6 +253,46 @@ async function runCommand(
     );
   }
   return outcome.exitCode;
+}
+
+async function loginCommand(deps: MainDeps, store: CredentialStore, command: Extract<Command, { kind: "login" }>): Promise<number> {
+  let apiUrl: string;
+  try {
+    apiUrl = resolveApiUrl(command.global, deps.env);
+  } catch (e) {
+    deps.stderr(line(`error: ${(e as ConfigError).message}`));
+    return EXIT.usage;
+  }
+  try {
+    const creds = await login(
+      { fetch: deps.fetch, now: deps.now, log: (t) => deps.stderr(line(t)), openBrowser: deps.openBrowser, callbackServer: deps.callbackServer, store },
+      { apiUrl, browser: command.browser, timeoutMs: LOGIN_TIMEOUT_MS },
+    );
+    const who = `account ${creds.account.userId}${creds.account.email ? ` (${creds.account.email})` : ""}`;
+    deps.stdout(line(`Logged in to ${apiUrl} as ${who}.\nSaved in ${store.path} (readable by you only).`));
+    if (hasApiKey(deps.env)) deps.stderr(line("note: PLUSWITHAI_API_KEY is set, and it wins over this login until you unset it."));
+    return EXIT.ok;
+  } catch (e) {
+    if (e instanceof LoginError) {
+      deps.stderr(line(`error: ${e.message}`));
+      return e.exitCode;
+    }
+    deps.stderr(line(`error: ${redact(describe(e))}`));
+    return EXIT.api;
+  }
+}
+
+async function logoutCommand(deps: MainDeps, store: CredentialStore): Promise<number> {
+  const { removed, revoked } = await logout({ fetch: deps.fetch, store });
+  if (!removed) deps.stdout(line("Not logged in: there was no saved login to delete."));
+  else {
+    deps.stdout(line(`Logged out of ${removed.apiUrl}: the saved login is deleted.`));
+    if (!revoked) {
+      deps.stdout(line('The server cannot revoke it from here: to end it at once, disconnect "Pluswithai CLI" under Integrations in the app.'));
+    }
+  }
+  if (hasApiKey(deps.env)) deps.stderr(line("note: PLUSWITHAI_API_KEY is still set: commands keep using it."));
+  return EXIT.ok;
 }
 
 /** After --stop, the hunt reads "running" until its agents' current steps end: wait this long for "stopped". */

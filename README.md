@@ -9,7 +9,7 @@ send a team of agents to hunt bugs on your site.
 - `hunt` starts a bug hunt and follows it live; every bug it lists was reproduced, with a video.
 - No runtime dependencies. Node 18.3 or later.
 - Readable CI logs, a GitHub step summary, failure annotations and JUnit XML.
-- Your API key is only read from the environment, and it is never printed.
+- On your machine, `pluswithai login` signs in with the browser. In CI, an API key from the environment, never printed.
 
 ## Quick start
 
@@ -29,6 +29,30 @@ Pluswithai · shop: 1 passed, 1 failed
   ✗ tests/checkout.spec.ts  failed  21.0s
 Details: https://pluswithai.com/app?project=shop
 ```
+
+## Log in on your machine
+
+No key needed on your own computer: log in with the browser.
+
+```sh
+npx @pluswithai/cli login
+```
+
+The CLI opens the app, where you approve **Pluswithai CLI**, and waits up to
+5 minutes. Over SSH, or with no browser, use `--no-browser` and open the page
+it prints in a browser on the same machine (the page returns to
+`127.0.0.1`). The login refreshes itself and is saved, readable by you only, in
+`$XDG_CONFIG_HOME/pluswithai/credentials.json` (default
+`~/.config/pluswithai/`; `%APPDATA%\pluswithai\` on Windows).
+
+```sh
+pluswithai whoami    # which account, and whether a key or the login is used
+pluswithai logout    # delete the saved login
+```
+
+`PLUSWITHAI_API_KEY`, when set, always wins over the login, so CI and scripts
+behave the same on every machine. To end a login at once on every device,
+disconnect **Pluswithai CLI** under **Integrations** in the app.
 
 ## GitHub Actions
 
@@ -86,10 +110,12 @@ Inside GitHub Actions, the CLI also:
 | `pluswithai projects` | List your projects |
 | `pluswithai tests --project <name>` | List a project's test files |
 | `pluswithai runs --project <name>` | Show recent runs (`--limit`, 1–100) |
-| `pluswithai whoami` | Check that the key works |
+| `pluswithai login` | Log in with the browser (`--no-browser` only prints the page) |
+| `pluswithai logout` | Delete the saved login |
+| `pluswithai whoami` | Show the account, and whether the key or the login is used |
 | `pluswithai mcp` | Serve Pluswithai's MCP tools over stdio, for AI agents |
 
-Every command takes `--help`, and every command except `mcp` takes `--json`.
+Every command takes `--help`, and every command except `login`, `logout` and `mcp` takes `--json`.
 
 ## Run tests on your machine
 
@@ -182,7 +208,7 @@ Use a key with **Agent** access to get every tool. Logs go to stderr; stdout car
 
 | Variable | |
 |---|---|
-| `PLUSWITHAI_API_KEY` | Required. There is no `--api-key` flag, because flags end up in your shell history. |
+| `PLUSWITHAI_API_KEY` | Required in CI; on your machine `pluswithai login` can replace it. When set, it wins over the login. There is no `--api-key` flag, because flags end up in your shell history. |
 | `PLUSWITHAI_API_URL` | Default `https://api.pluswithai.com` (or `--api-url`) |
 | `PLUSWITHAI_APP_URL` | Default `https://pluswithai.com`, used for links (or `--app-url`) |
 

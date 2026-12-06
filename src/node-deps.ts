@@ -1,10 +1,13 @@
 /** The real process behind MainDeps: Node's fetch, streams, clock and files. */
 import { spawn } from "node:child_process";
-import { access, appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import type { MainDeps } from "./main.js";
 import type { Env } from "./config.js";
+import { credentialsPath } from "./credentials.js";
+import { openBrowser, startCallbackServer } from "./loopback.js";
 
 export function nodeDeps(proc: { argv: string[]; env: Env; stdin?: NodeJS.ReadableStream }): MainDeps {
   return {
@@ -31,6 +34,17 @@ export function nodeDeps(proc: { argv: string[]; env: Env; stdin?: NodeJS.Readab
       await writeFile(path, bytes);
     },
     remove: (path) => rm(path, { force: true }),
+    credentialsFile: credentialsPath(proc.env, process.platform, homedir()),
+    writePrivate: async (path, data) => {
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      // Written aside, then renamed: another pluswithai process never reads half a file.
+      const tmp = `${path}.${process.pid}.tmp`;
+      await writeFile(tmp, data, { mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, path);
+    },
+    openBrowser: (url) => openBrowser(url, process.platform, proc.env),
+    callbackServer: startCallbackServer,
     terminal: () => ({ tty: process.stdout.isTTY === true, columns: process.stdout.columns ?? 80, rows: process.stdout.rows ?? 24 }),
     onInterrupt: (handler) => {
       // While a hunt is followed, Ctrl+C stops following instead of killing the process mid-line.

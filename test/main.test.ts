@@ -3,6 +3,7 @@ import { main, type MainDeps } from "../src/main.js";
 import { VERSION } from "../src/version.js";
 import { run } from "./fixtures.js";
 import type { RunResult } from "../src/client.js";
+import { API, fakeAuthServer } from "./oauth-fake.js";
 
 const KEY = "pwai_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 
@@ -15,7 +16,15 @@ interface FakeApi {
   /** Exit code per spawned command ("npm", "npx playwright install", "npx playwright test"). */
   spawn?: (command: string, args: string[]) => number;
   terminal?: { tty: boolean; columns: number; rows?: number };
+  /** What the browser brings back to the login's listener, given the authorize URL; null: it never comes. */
+  callback?: (authorize: URL) => Record<string, string> | null;
+  /** Whether a browser could be opened. */
+  browserOpens?: boolean;
+  /** An OAuth server answering before the routes below (discovery, register, authorize, token, pwao_ reads). */
+  auth?: ReturnType<typeof fakeAuthServer>;
 }
+
+export const CREDS_FILE = "/cfg/pluswithai/credentials.json";
 
 const b64 = (text: string) => Buffer.from(text).toString("base64");
 const EXPORT = {
@@ -37,11 +46,17 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
   const spawned: Array<{ command: string; args: string[]; cwd: string; env: Record<string, string | undefined> }> = [];
   const polls: Record<string, number> = {};
   const interrupts: Array<() => void> = [];
+  const opened: string[] = [];
+  const replies: Array<{ ok: boolean; message: string }> = [];
+  let closed = 0;
   let t = 0;
   const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
     const path = decodeURIComponent(url.pathname);
+    if (api.auth && path === "/oauth/authorize") return api.auth.authorize(url);
+    const oauth = api.auth?.route(method, path, init);
+    if (oauth) return oauth;
     const custom = api.route?.(method, path);
     if (custom) return custom;
     if (path === "/mcp") {
@@ -83,6 +98,27 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
     appendFile: async (p, d) => { files[p] = (files[p] ?? "") + d; },
     readText: async (p) => disk[p] ?? null,
     writeBytes: async (p, bytes) => { disk[p] = new TextDecoder().decode(bytes); },
+    writePrivate: async (p, d) => { disk[p] = d; },
+    credentialsFile: CREDS_FILE,
+    openBrowser: async (url) => {
+      opened.push(url);
+      return api.browserOpens ?? true;
+    },
+    callbackServer: async () => ({
+      redirectUri: "http://127.0.0.1:5555/callback",
+      wait: async (_ms, reply) => {
+        const printed = err.join("").match(/https?:\/\/\S+\/oauth\/authorize\S+/);
+        const authorize = new URL(printed![0]);
+        const fields = api.callback
+          ? api.callback(authorize)
+          : { code: "pwacode_1", state: authorize.searchParams.get("state")!, iss: "http://api.test" };
+        if (!fields) return null;
+        const q = new URLSearchParams(fields);
+        replies.push(reply(q));
+        return q;
+      },
+      close: async () => { closed++; },
+    }),
     remove: async (p) => { delete disk[p]; },
     exists: async (p) => p in disk || Object.keys(disk).some((k) => k.startsWith(`${p}/`)),
     spawn: async (command, args, opts) => {
@@ -95,7 +131,7 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
       return () => {};
     },
   };
-  return { deps, out: () => out.join(""), err: () => err.join(""), files, disk, spawned, fetchFn, interrupts };
+  return { deps, out: () => out.join(""), err: () => err.join(""), files, disk, spawned, fetchFn, interrupts, opened, replies, closed: () => closed };
 }
 
 describe("main — meta", () => {
@@ -148,7 +184,7 @@ describe("main — read commands", () => {
   it("whoami --json", async () => {
     const h = harness(["whoami", "--json"]);
     await main(h.deps);
-    expect(JSON.parse(h.out())).toEqual({ userId: "u1", email: null, isAdmin: false });
+    expect(JSON.parse(h.out())).toEqual({ userId: "u1", email: null, isAdmin: false, auth: "api-key", apiUrl: "https://api.pluswithai.com" });
   });
 
   it("projects, as text and JSON", async () => {
@@ -566,5 +602,191 @@ describe("main — hunt", () => {
     // No credits ends the hunt like an error (exit 1), not like an API failure.
     expect(await main(broke.deps)).toBe(1);
     expect(broke.err()).toContain("out of credits");
+  });
+});
+
+describe("main — login, logout and the stored login", () => {
+  const NO_KEY = { PLUSWITHAI_API_KEY: undefined, PLUSWITHAI_API_URL: API };
+  /** The person approves in the browser. */
+  const approving = (auth: ReturnType<typeof fakeAuthServer>) => (u: URL) => ({ code: auth.approve(u), state: u.searchParams.get("state")!, iss: API });
+
+  async function loggedIn(opts: Parameters<typeof fakeAuthServer>[0] = {}) {
+    const auth = fakeAuthServer({ anyLoopbackPort: true, ...opts });
+    const h = harness(["login", "--no-browser"], { auth, callback: approving(auth) }, NO_KEY);
+    expect(await main(h.deps)).toBe(0);
+    return { auth, disk: h.disk, login: h };
+  }
+
+  /** Another command on the same machine (same disk), with the same server. */
+  function next(argv: string[], state: Awaited<ReturnType<typeof loggedIn>>, env: Record<string, string | undefined> = NO_KEY) {
+    const h = harness(argv, { auth: state.auth }, env);
+    Object.assign(h.disk, state.disk);
+    return h;
+  }
+
+  it("login prints the page, waits for the browser, saves the login and says where", async () => {
+    const { login: h, disk } = await loggedIn();
+    expect(h.err()).toContain("Open this page to log in:");
+    expect(h.err()).toContain(`${API}/oauth/authorize?`);
+    expect(h.opened).toEqual([]);
+    expect(h.out()).toBe(`Logged in to ${API} as account u-login.\nSaved in ${CREDS_FILE} (readable by you only).\n`);
+    expect(JSON.parse(disk[CREDS_FILE]!)).toMatchObject({ apiUrl: API, account: { userId: "u-login" } });
+    expect(h.closed()).toBe(1);
+  });
+
+  it("login opens the browser by default, and names the account's email when there is one", async () => {
+    const auth = fakeAuthServer({ anyLoopbackPort: true, email: "me@example.com" });
+    const h = harness(["login", "--api-url", API], { auth, callback: approving(auth) }, { PLUSWITHAI_API_KEY: undefined });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.opened).toHaveLength(1);
+    expect(h.out()).toContain("as account u-login (me@example.com).");
+  });
+
+  it("login with a key set still logs in, and warns that the key wins", async () => {
+    const auth = fakeAuthServer({ anyLoopbackPort: true });
+    const h = harness(["login"], { auth, callback: approving(auth) }, { PLUSWITHAI_API_URL: API });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.err()).toContain("PLUSWITHAI_API_KEY is set, and it wins over this login");
+  });
+
+  it("login: a bad --api-url is a usage error; a cancelled or timed-out login keeps its exit code; a server without OAuth exits 3", async () => {
+    const bad = harness(["login", "--api-url", "ftp://x"], {}, NO_KEY);
+    expect(await main(bad.deps)).toBe(2);
+    expect(bad.err()).toContain("--api-url must be an http(s) URL");
+
+    const auth = fakeAuthServer({ anyLoopbackPort: true });
+    const denied = harness(["login"], { auth, callback: (u) => ({ error: "access_denied", state: u.searchParams.get("state")! }) }, NO_KEY);
+    expect(await main(denied.deps)).toBe(1);
+    expect(denied.err()).toContain("error: Login cancelled in the browser.");
+
+    const idle = harness(["login"], { auth, callback: () => null }, NO_KEY);
+    expect(await main(idle.deps)).toBe(4);
+
+    const none = harness(["login"], {}, NO_KEY);
+    expect(await main(none.deps)).toBe(3);
+    expect(none.err()).toContain("does not offer browser login");
+  });
+
+  it("whoami and reads use the stored login when no key is set", async () => {
+    const state = await loggedIn();
+    const who = next(["whoami"], state);
+    expect(await main(who.deps)).toBe(0);
+    expect(who.out()).toBe(`Logged in (pluswithai login) as account u-login\nAPI: ${API}\nLogin saved in: ${CREDS_FILE}\n`);
+    const whoJson = next(["whoami", "--json"], state);
+    await main(whoJson.deps);
+    expect(JSON.parse(whoJson.out())).toEqual({ userId: "u-login", email: null, isAdmin: false, auth: "login", apiUrl: API });
+    const projects = next(["projects", "--json"], state, { PLUSWITHAI_API_KEY: undefined });
+    expect(await main(projects.deps)).toBe(0);
+    expect(JSON.parse(projects.out())[0].name).toBe("mine");
+  });
+
+  it("PLUSWITHAI_API_KEY wins over the login, and the file is not even read", async () => {
+    const state = await loggedIn();
+    const h = next(["whoami", "--json"], state, { PLUSWITHAI_API_URL: API });
+    const read = vi.spyOn(h.deps, "readText");
+    expect(await main(h.deps)).toBe(0);
+    expect(JSON.parse(h.out())).toMatchObject({ userId: "u1", auth: "api-key" });
+    expect(read).not.toHaveBeenCalled();
+    const sent = h.fetchFn.mock.calls.map((c) => new Headers((c[1] as RequestInit).headers).get("Authorization"));
+    expect(sent).toEqual([`Bearer ${KEY}`]);
+  });
+
+  it("a login to one API is not used for another", async () => {
+    const state = await loggedIn();
+    const h = next(["projects"], state, { PLUSWITHAI_API_KEY: undefined, PLUSWITHAI_API_URL: "https://api.pluswithai.com" });
+    expect(await main(h.deps)).toBe(2);
+    expect(h.err()).toContain(`You are logged in to ${API}, not https://api.pluswithai.com`);
+  });
+
+  it("not logged in and no key: says both ways", async () => {
+    const h = harness(["projects"], {}, { PLUSWITHAI_API_KEY: undefined });
+    expect(await main(h.deps)).toBe(2);
+    expect(h.err()).toContain('Not logged in. Run "pluswithai login", or set PLUSWITHAI_API_KEY');
+  });
+
+  it("an access token the server rejects is refreshed once and the call retried; the new tokens are saved", async () => {
+    const state = await loggedIn();
+    const before = JSON.parse(state.disk[CREDS_FILE]!);
+    state.auth.expireAccess();
+    const h = next(["projects"], state);
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toContain("mine");
+    expect(state.auth.st.refreshes).toBe(1);
+    const after = JSON.parse(h.disk[CREDS_FILE]!);
+    expect(after.refreshToken).not.toBe(before.refreshToken);
+    expect(after.accessToken).not.toBe(before.accessToken);
+  });
+
+  it("an expired access token is refreshed before the call", async () => {
+    const state = await loggedIn();
+    const c = JSON.parse(state.disk[CREDS_FILE]!);
+    state.disk[CREDS_FILE] = JSON.stringify({ ...c, expiresAt: 0 });
+    const h = next(["whoami"], state);
+    expect(await main(h.deps)).toBe(0);
+    expect(state.auth.st.refreshes).toBe(1);
+    // Exactly one /me: refreshed first, not after a 401.
+    expect(h.fetchFn.mock.calls.filter((call) => String(call[0]).endsWith("/me"))).toHaveLength(1);
+  });
+
+  it("when the refresh fails too, the command says to log in again", async () => {
+    const state = await loggedIn();
+    state.auth.expireAccess();
+    state.auth.st.refresh.clear();
+    const h = next(["projects"], state);
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toContain("error: 401 Invalid or expired token");
+    expect(h.err()).toContain('Run "pluswithai login" again.');
+
+    const expired = next(["projects"], state);
+    expired.disk[CREDS_FILE] = JSON.stringify({ ...JSON.parse(state.disk[CREDS_FILE]!), expiresAt: 0 });
+    expect(await main(expired.deps)).toBe(3);
+    expect(expired.err()).toContain("error: 401 Your login has expired or was revoked.\nRun \"pluswithai login\" again.");
+  });
+
+  it("the MCP proxy relays with the login, and tells a 401 to log in again", async () => {
+    const state = await loggedIn();
+    const h = next(["mcp"], state);
+    h.deps.stdinLines = async function* () {
+      yield JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    };
+    expect(await main(h.deps)).toBe(0);
+    const auth = new Headers((h.fetchFn.mock.calls.at(-1)![1] as RequestInit).headers).get("Authorization");
+    expect(auth).toMatch(/^Bearer pwao_/);
+
+    const expired = next(["mcp"], state);
+    expired.disk[CREDS_FILE] = JSON.stringify({ ...JSON.parse(state.disk[CREDS_FILE]!), expiresAt: 0 });
+    state.auth.st.refresh.clear();
+    expired.deps.stdinLines = async function* () {
+      yield JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
+    };
+    expect(await main(expired.deps)).toBe(0);
+    expect(JSON.parse(expired.out()).error.message).toBe('Pluswithai: 401 Your login has expired or was revoked. Run "pluswithai login" again.');
+  });
+
+  it("logout deletes the login; the next call says to log in", async () => {
+    const state = await loggedIn();
+    const out = next(["logout"], state);
+    expect(await main(out.deps)).toBe(0);
+    expect(out.out()).toBe(
+      `Logged out of ${API}: the saved login is deleted.\n` +
+        'The server cannot revoke it from here: to end it at once, disconnect "Pluswithai CLI" under Integrations in the app.\n',
+    );
+    expect(out.disk[CREDS_FILE]).toBeUndefined();
+    const after = harness(["projects"], {}, NO_KEY);
+    Object.assign(after.disk, out.disk);
+    expect(await main(after.deps)).toBe(2);
+    expect(after.err()).toContain("Not logged in");
+  });
+
+  it("logout revokes when the server can; with nothing saved it says so; a set key is pointed out", async () => {
+    const state = await loggedIn({ revocation: true });
+    const out = next(["logout"], state, { PLUSWITHAI_API_KEY: KEY });
+    expect(await main(out.deps)).toBe(0);
+    expect(out.out()).toBe(`Logged out of ${API}: the saved login is deleted.\n`);
+    expect(state.auth.st.revoked).toHaveLength(2);
+    expect(out.err()).toContain("PLUSWITHAI_API_KEY is still set");
+    const again = harness(["logout"], {}, NO_KEY);
+    expect(await main(again.deps)).toBe(0);
+    expect(again.out()).toContain("Not logged in: there was no saved login to delete.");
   });
 });

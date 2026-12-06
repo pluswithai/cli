@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { createMcpProxy, runMcpProxy } from "../src/mcp-proxy.js";
+import { ApiError, apiKeyAuth } from "../src/client.js";
+
+const KEY_HINT = "Check PLUSWITHAI_API_KEY.";
 import { VERSION } from "../src/version.js";
 
 const KEY = "pwai_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
@@ -15,7 +18,8 @@ function harness(handler: (body: any, init: RequestInit) => Response | Promise<R
   });
   const proxy = createMcpProxy({
     apiUrl: "https://api.example",
-    apiKey: KEY,
+    auth: apiKeyAuth(KEY),
+    unauthorizedHint: KEY_HINT,
     fetch: fetchFn as unknown as typeof fetch,
     write: (line) => out.push(line),
     log: (msg) => logs.push(msg),
@@ -87,6 +91,20 @@ describe("createMcpProxy", () => {
     expect(h.parsed()).toEqual([
       { jsonrpc: "2.0", id: "a", error: { code: -32001, message: "Pluswithai: 401 Invalid or revoked API key. Check PLUSWITHAI_API_KEY." } },
     ]);
+  });
+
+  it("a login that cannot give a token (its refresh unreachable) answers each request with why", async () => {
+    const out: string[] = [];
+    const proxy = createMcpProxy({
+      apiUrl: "https://api.example",
+      auth: { token: async () => { throw new ApiError("Could not reach api.example: offline", 0, true); } },
+      unauthorizedHint: 'Run "pluswithai login" again.',
+      fetch: vi.fn() as unknown as typeof fetch,
+      write: (line) => out.push(line),
+      log: () => {},
+    });
+    await proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" }));
+    expect(JSON.parse(out[0]!).error.message).toBe("Pluswithai: Could not reach api.example: offline");
   });
 
   it("uses the error field, or the status text, when there is no description", async () => {
@@ -167,7 +185,8 @@ describe("runMcpProxy", () => {
     }
     const done = runMcpProxy({
       apiUrl: "https://api.example",
-      apiKey: KEY,
+      auth: apiKeyAuth(KEY),
+    unauthorizedHint: KEY_HINT,
       fetch: fetchFn as unknown as typeof fetch,
       write: (l) => out.push(l),
       log: () => {},
