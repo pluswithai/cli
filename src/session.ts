@@ -11,7 +11,8 @@ import { refreshTokens } from "./oauth.js";
 
 /** Refresh this long before the access token expires. */
 export const REFRESH_SKEW_MS = 60_000;
-export const LOGIN_EXPIRED = "401 Your login has expired or was revoked.";
+export const LOGIN_EXPIRED_TEXT = "Your login has expired or was revoked.";
+export const LOGIN_EXPIRED = `401 ${LOGIN_EXPIRED_TEXT}`;
 
 export interface SessionDeps {
   fetch: typeof fetch;
@@ -21,6 +22,7 @@ export interface SessionDeps {
 
 export class LoginSession implements BearerSource {
   private renewing: Promise<boolean> | null = null;
+  readonly unauthorized = LOGIN_EXPIRED_TEXT;
 
   constructor(
     private creds: Credentials,

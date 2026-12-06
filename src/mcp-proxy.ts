@@ -91,6 +91,8 @@ export function createMcpProxy(deps: ProxyDeps) {
         detail = "";
       }
       const hint = res.status === 401 ? `. ${deps.unauthorizedHint}` : "";
+      // Its own period goes: the hint below adds one.
+      if (res.status === 401 && deps.auth.unauthorized) detail = deps.auth.unauthorized.replace(/\.$/, "");
       fail(payload, `Pluswithai: ${res.status} ${detail || res.statusText || "request failed"}${hint}`);
       return;
     }

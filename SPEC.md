@@ -115,8 +115,11 @@ the CLI is authenticated (`"auth": "api-key" | "login"` in JSON).
    never overlap, and the file is re-read first (another process may have
    rotated the refresh token). A failed refresh → "Run pluswithai login again".
 7. `logout` revokes (RFC 7009) when the metadata lists a
-   `revocation_endpoint`, then deletes the file; otherwise it only deletes the
-   file and says how to disconnect the app.
+   `revocation_endpoint`, then deletes the file. If revoking fails (offline),
+   the file is still deleted and a warning says to disconnect "Pluswithai CLI"
+   under Integrations; a server without the endpoint gets the same pointer.
+8. With a login, a 401 always reads "Your login has expired or was revoked"
+   plus "Run pluswithai login again", never the server's API-key wording.
 
 ## 3. Exit codes
 

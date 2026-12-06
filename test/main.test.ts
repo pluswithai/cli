@@ -734,8 +734,9 @@ describe("main — login, logout and the stored login", () => {
     state.auth.st.refresh.clear();
     const h = next(["projects"], state);
     expect(await main(h.deps)).toBe(3);
-    expect(h.err()).toContain("error: 401 Invalid or expired token");
-    expect(h.err()).toContain('Run "pluswithai login" again.');
+    // The server says "API key"; someone who logged in is told about their login.
+    expect(h.err()).toBe('error: 401 Your login has expired or was revoked.\nRun "pluswithai login" again.\n');
+    expect(h.err()).not.toContain("API key");
 
     const expired = next(["projects"], state);
     expired.disk[CREDS_FILE] = JSON.stringify({ ...JSON.parse(state.disk[CREDS_FILE]!), expiresAt: 0 });
@@ -782,11 +783,46 @@ describe("main — login, logout and the stored login", () => {
     const state = await loggedIn({ revocation: true });
     const out = next(["logout"], state, { PLUSWITHAI_API_KEY: KEY });
     expect(await main(out.deps)).toBe(0);
-    expect(out.out()).toBe(`Logged out of ${API}: the saved login is deleted.\n`);
+    expect(out.out()).toBe(`Logged out of ${API}: the login is revoked on the server and deleted from this computer.\n`);
     expect(state.auth.st.revoked).toHaveLength(2);
     expect(out.err()).toContain("PLUSWITHAI_API_KEY is still set");
     const again = harness(["logout"], {}, NO_KEY);
     expect(await main(again.deps)).toBe(0);
     expect(again.out()).toContain("Not logged in: there was no saved login to delete.");
+  });
+
+  it("after logout revoked it on the server, an old copy of the login is refused with the login wording", async () => {
+    const state = await loggedIn({ revocation: true });
+    const copy = state.disk[CREDS_FILE]!;
+    const out = next(["logout"], state);
+    expect(await main(out.deps)).toBe(0);
+    const stale = next(["projects"], state);
+    stale.disk[CREDS_FILE] = copy;
+    expect(await main(stale.deps)).toBe(3);
+    expect(stale.err()).toBe('error: 401 Your login has expired or was revoked.\nRun "pluswithai login" again.\n');
+  });
+
+  it("logout when the revocation fails: still logged out here, with a warning saying where to end it", async () => {
+    const state = await loggedIn({ revocation: true });
+    const h = next(["logout"], state, { ...NO_KEY });
+    const real = h.deps.fetch;
+    h.deps.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/oauth/revoke")) throw new Error("offline");
+      return real(input, init);
+    }) as typeof fetch;
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toBe(`Logged out of ${API} on this computer: the saved login is deleted.\n`);
+    expect(h.err()).toContain('warning: the server login could not be revoked (offline, or the server did not answer). To end it, disconnect "Pluswithai CLI" under Integrations in the app.');
+    expect(h.disk[CREDS_FILE]).toBeUndefined();
+  });
+
+  it("whoami shows the account's email for a login, as text and JSON", async () => {
+    const state = await loggedIn({ email: "me@example.com" });
+    const who = next(["whoami"], state);
+    expect(await main(who.deps)).toBe(0);
+    expect(who.out()).toContain("Logged in (pluswithai login) as account u-login (me@example.com)");
+    const whoJson = next(["whoami", "--json"], state);
+    await main(whoJson.deps);
+    expect(JSON.parse(whoJson.out())).toMatchObject({ email: "me@example.com", auth: "login" });
   });
 });

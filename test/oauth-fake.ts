@@ -29,7 +29,8 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
   const st = {
     clients: new Map<string, string[]>(),
     codes: new Map<string, { clientId: string; redirectUri: string; challenge: string }>(),
-    access: new Set<string>(),
+    /** access token → client id */
+    access: new Map<string, string>(),
     refresh: new Map<string, { clientId: string; rotated: boolean }>(),
     registered: [] as Array<Record<string, unknown>>,
     refreshes: 0,
@@ -51,7 +52,7 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
     st.n++;
     const access = `pwao_access${st.n}_${"x".repeat(20)}`;
     const refresh = `pwar_refresh${st.n}_${"y".repeat(20)}`;
-    st.access.add(access);
+    st.access.set(access, clientId);
     st.refresh.set(refresh, { clientId, rotated: false });
     return json({ access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: opts.expiresIn ?? 3600, scope: "read run write" });
   };
@@ -104,12 +105,17 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
     if (path === "/oauth/revoke" && method === "POST") {
       const p = Object.fromEntries(new URLSearchParams(String(init?.body)));
       st.revoked.push(p);
-      st.access.delete(p.token!);
-      st.refresh.delete(p.token!);
+      // Like the backend: a token of this client ends its whole connection (access and refresh).
+      const owner = st.access.get(p.token!) ?? st.refresh.get(p.token!)?.clientId;
+      if (owner === p.client_id) {
+        for (const [t, c] of st.access) if (c === owner) st.access.delete(t);
+        for (const [t, r] of st.refresh) if (r.clientId === owner) st.refresh.delete(t);
+      }
       return new Response(null, { status: 200 });
     }
     if (auth.startsWith("Bearer pwao_")) {
-      if (!st.access.has(auth.slice(7))) return json({ error: "Invalid or expired token" }, 401);
+      // The old backend wording, which a login must never show: the CLI replaces it.
+      if (!st.access.has(auth.slice(7))) return json({ error: "Invalid or revoked API key" }, 401);
       if (path === "/me") return json({ userId: "u-login", email: opts.email ?? null, isAdmin: false });
       if (path === "/projects") return json({ projects: [{ name: "mine", url: "https://mine.example", createdAt: "2026-01-02T00:00:00Z" }] });
     }

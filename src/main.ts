@@ -283,13 +283,17 @@ async function loginCommand(deps: MainDeps, store: CredentialStore, command: Ext
 }
 
 async function logoutCommand(deps: MainDeps, store: CredentialStore): Promise<number> {
-  const { removed, revoked } = await logout({ fetch: deps.fetch, store });
+  const { removed, revocation } = await logout({ fetch: deps.fetch, store });
+  const disconnect = 'disconnect "Pluswithai CLI" under Integrations in the app';
   if (!removed) deps.stdout(line("Not logged in: there was no saved login to delete."));
-  else {
+  else if (revocation === "revoked") {
+    deps.stdout(line(`Logged out of ${removed.apiUrl}: the login is revoked on the server and deleted from this computer.`));
+  } else if (revocation === "failed") {
+    deps.stdout(line(`Logged out of ${removed.apiUrl} on this computer: the saved login is deleted.`));
+    deps.stderr(line(`warning: the server login could not be revoked (offline, or the server did not answer). To end it, ${disconnect}.`));
+  } else {
     deps.stdout(line(`Logged out of ${removed.apiUrl}: the saved login is deleted.`));
-    if (!revoked) {
-      deps.stdout(line('The server cannot revoke it from here: to end it at once, disconnect "Pluswithai CLI" under Integrations in the app.'));
-    }
+    deps.stdout(line(`The server cannot revoke it from here: to end it at once, ${disconnect}.`));
   }
   if (hasApiKey(deps.env)) deps.stderr(line("note: PLUSWITHAI_API_KEY is still set: commands keep using it."));
   return EXIT.ok;

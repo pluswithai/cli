@@ -47,7 +47,7 @@ it prints in a browser on the same machine (the page returns to
 
 ```sh
 pluswithai whoami    # which account, and whether a key or the login is used
-pluswithai logout    # delete the saved login
+pluswithai logout    # revoke the login on the server, delete it here
 ```
 
 `PLUSWITHAI_API_KEY`, when set, always wins over the login, so CI and scripts
@@ -111,7 +111,7 @@ Inside GitHub Actions, the CLI also:
 | `pluswithai tests --project <name>` | List a project's test files |
 | `pluswithai runs --project <name>` | Show recent runs (`--limit`, 1–100) |
 | `pluswithai login` | Log in with the browser (`--no-browser` only prints the page) |
-| `pluswithai logout` | Delete the saved login |
+| `pluswithai logout` | Revoke the login on the server and delete it here |
 | `pluswithai whoami` | Show the account, and whether the key or the login is used |
 | `pluswithai mcp` | Serve Pluswithai's MCP tools over stdio, for AI agents |
 

@@ -159,6 +159,8 @@ export interface BearerSource {
   token(): Promise<string>;
   /** After a 401: get a new token. False when that is not possible (log in again). */
   renew?(): Promise<boolean>;
+  /** What a 401 that survived renew() means for this source, shown instead of the server's text. */
+  readonly unauthorized?: string;
 }
 
 export const apiKeyAuth = (apiKey: string): BearerSource => ({ token: async () => apiKey });
@@ -284,6 +286,8 @@ export class Client {
         if (Number.isFinite(header) && header > 0) retryAfter = header;
       }
       message = (message || res.statusText || "Request failed").slice(0, MAX_ERROR_TEXT);
+      // A login is not an API key: never let a server's key wording reach someone who logged in.
+      if (res.status === 401 && this.opts.auth.unauthorized) message = this.opts.auth.unauthorized;
       const transient = res.status === 429 || res.status >= 500;
       throw new ApiError(this.clean(`${res.status} ${message}`), res.status, transient, retryAfter);
     }

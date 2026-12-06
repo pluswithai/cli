@@ -180,7 +180,7 @@ describe("logout", () => {
   it("without a login: nothing to revoke, and an unreadable file is removed anyway", async () => {
     const h = harness();
     h.disk["/c.json"] = "garbage";
-    expect(await logout({ fetch: h.deps.fetch, store: h.deps.store })).toEqual({ removed: null, revoked: false });
+    expect(await logout({ fetch: h.deps.fetch, store: h.deps.store })).toEqual({ removed: null, revocation: "unsupported" });
     expect(h.disk).toEqual({});
   });
 
@@ -188,8 +188,25 @@ describe("logout", () => {
     const h = harness({ revocation: true });
     const c = await go(h);
     const result = await logout({ fetch: h.deps.fetch, store: h.deps.store });
-    expect(result).toEqual({ removed: c, revoked: true });
+    expect(result).toEqual({ removed: c, revocation: "revoked" });
     expect(h.server.st.revoked.map((r) => r.token_type_hint)).toEqual(["refresh_token", "access_token"]);
+    expect(h.server.st.access.size).toBe(0);
+    expect(h.server.st.refresh.size).toBe(0);
+    expect(h.disk).toEqual({});
+  });
+
+  it.each([
+    ["offline", () => true],
+    ["the second request fails", (n: number) => n === 2],
+  ])("a revocation that fails (%s) still deletes the file, and says so", async (_l, failOn) => {
+    const h = harness({ revocation: true });
+    await go(h);
+    let n = 0;
+    const flaky = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/oauth/revoke") && failOn(++n)) throw new Error("offline");
+      return h.deps.fetch(input, init);
+    }) as typeof fetch;
+    expect((await logout({ fetch: flaky, store: h.deps.store })).revocation).toBe("failed");
     expect(h.disk).toEqual({});
   });
 
@@ -197,7 +214,7 @@ describe("logout", () => {
     const h = harness();
     const c = await go(h);
     const calls = h.fetchFn.mock.calls.length;
-    expect(await logout({ fetch: h.deps.fetch, store: h.deps.store })).toEqual({ removed: c, revoked: false });
+    expect(await logout({ fetch: h.deps.fetch, store: h.deps.store })).toEqual({ removed: c, revocation: "unsupported" });
     expect(h.fetchFn.mock.calls.length).toBe(calls);
     expect(h.disk).toEqual({});
   });

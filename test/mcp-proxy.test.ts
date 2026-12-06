@@ -93,6 +93,20 @@ describe("createMcpProxy", () => {
     ]);
   });
 
+  it("a 401 for a login says the login expired, whatever the server's wording", async () => {
+    const out: string[] = [];
+    const proxy = createMcpProxy({
+      apiUrl: "https://api.example",
+      auth: { token: async () => "pwao_x", unauthorized: "Your login has expired or was revoked." },
+      unauthorizedHint: 'Run "pluswithai login" again.',
+      fetch: (async () => json({ error: "invalid_token", error_description: "Invalid or revoked API key" }, 401)) as unknown as typeof fetch,
+      write: (line) => out.push(line),
+      log: () => {},
+    });
+    await proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 8, method: "ping" }));
+    expect(JSON.parse(out[0]!).error.message).toBe('Pluswithai: 401 Your login has expired or was revoked. Run "pluswithai login" again.');
+  });
+
   it("a login that cannot give a token (its refresh unreachable) answers each request with why", async () => {
     const out: string[] = [];
     const proxy = createMcpProxy({

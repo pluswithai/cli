@@ -123,8 +123,12 @@ export async function login(deps: LoginDeps, opts: { apiUrl: string; browser: bo
 export interface LogoutResult {
   /** The login that was removed, null when there was none. */
   removed: Credentials | null;
-  /** The server confirmed it ended the login (RFC 7009); false when it has no revocation endpoint. */
-  revoked: boolean;
+  /**
+   * "revoked": the server confirmed it ended the login (RFC 7009). "failed": it
+   * has a revocation endpoint, but the request failed (offline, an error).
+   * "unsupported": it has none. The file is deleted in every case.
+   */
+  revocation: "revoked" | "failed" | "unsupported";
 }
 
 export async function logout(deps: { fetch: typeof fetch; store: CredentialStore }): Promise<LogoutResult> {
@@ -132,14 +136,16 @@ export async function logout(deps: { fetch: typeof fetch; store: CredentialStore
   if (!creds) {
     // A file that is not a login we can read is still removed.
     await deps.store.remove();
-    return { removed: null, revoked: false };
+    return { removed: null, revocation: "unsupported" };
   }
-  let revoked = false;
+  let revocation: LogoutResult["revocation"] = "unsupported";
   if (creds.revocationEndpoint) {
     // Revoking the refresh token ends the login; the access token goes too, for servers that keep them apart.
-    revoked = await revokeToken(deps.fetch, creds.revocationEndpoint, creds.clientId, creds.refreshToken, "refresh_token");
-    await revokeToken(deps.fetch, creds.revocationEndpoint, creds.clientId, creds.accessToken, "access_token");
+    const refresh = await revokeToken(deps.fetch, creds.revocationEndpoint, creds.clientId, creds.refreshToken, "refresh_token");
+    const access = await revokeToken(deps.fetch, creds.revocationEndpoint, creds.clientId, creds.accessToken, "access_token");
+    revocation = refresh && access ? "revoked" : "failed";
   }
+  // Deleted whatever the server said: offline, the person still wants this computer logged out.
   await deps.store.remove();
-  return { removed: creds, revoked };
+  return { removed: creds, revocation };
 }

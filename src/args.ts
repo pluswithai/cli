@@ -464,8 +464,10 @@ Exit codes:
   3  Pluswithai or network error   4  timed out waiting for the browser`,
   logout: `Usage: pluswithai logout
 
-Delete the login "pluswithai login" saved on this machine (and revoke it,
-when the server supports that). Does not touch PLUSWITHAI_API_KEY.
+Revoke the login "pluswithai login" saved on this machine on the server,
+and delete it here. If the server cannot be reached the login is still
+deleted here, and the CLI says where to end it in the app.
+Does not touch PLUSWITHAI_API_KEY.
 
 Options:
   -h, --help   Show help`,
