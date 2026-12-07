@@ -473,8 +473,9 @@ Options:
   -h, --help   Show help`,
   whoami: `Usage: pluswithai whoami [--json]
 
-Show which account the CLI acts as, and how it is authenticated:
-PLUSWITHAI_API_KEY, or the login from "pluswithai login".
+Show which account the CLI acts as (email and account id), and how it is
+authenticated: PLUSWITHAI_API_KEY, or the login from "pluswithai login".
+With --json, credentialsFile is where the login is saved (null with a key).
 
 ${GLOBAL_HELP}`,
 };

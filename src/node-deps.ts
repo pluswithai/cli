@@ -45,7 +45,12 @@ export function nodeDeps(proc: { argv: string[]; env: Env; stdin?: NodeJS.Readab
     },
     openBrowser: (url) => openBrowser(url, process.platform, proc.env),
     callbackServer: startCallbackServer,
-    terminal: () => ({ tty: process.stdout.isTTY === true, columns: process.stdout.columns ?? 80, rows: process.stdout.rows ?? 24 }),
+    // 0 is "unknown" too (a pseudo-terminal with no size, e.g. `script`): never lay text out in zero columns.
+    terminal: () => ({ tty: process.stdout.isTTY === true, columns: process.stdout.columns || 80, rows: process.stdout.rows || 24, errTty: process.stderr.isTTY === true }),
+    every: (ms, tick) => {
+      const timer = setInterval(tick, ms);
+      return () => clearInterval(timer);
+    },
     onInterrupt: (handler) => {
       // While a hunt is followed, Ctrl+C stops following instead of killing the process mid-line.
       const listener = () => handler();

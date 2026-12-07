@@ -21,10 +21,12 @@ import {
   summaryText,
   testsText,
   whoamiText,
+  loginText,
 } from "./report.js";
 import { executeRun, NoTestsError } from "./run.js";
 import { executeHunt, HUNT_EXIT } from "./hunt.js";
-import { bugDetail, createHuntView, findBug, palette } from "./hunt-view.js";
+import { bugDetail, createHuntView, findBug } from "./hunt-view.js";
+import { colorOn, isCi, palette, richOn, startSpinner, withSpinner } from "./terminal.js";
 import { colorDepthOf } from "./wordmark.js";
 import { runMcpProxy } from "./mcp-proxy.js";
 import { defaultDir, LocalSetupError, pullProject, testLocally, type LocalDeps } from "./local.js";
@@ -46,8 +48,10 @@ export interface MainDeps extends Omit<LocalDeps, "log">, CredentialIo {
   appendFile(path: string, data: string): Promise<void>;
   /** stdin, one line at a time — the MCP stdio transport. */
   stdinLines(): AsyncIterable<string>;
-  /** Whether stdout is a terminal, and how wide it is. */
-  terminal(): { tty: boolean; columns: number; rows: number };
+  /** Whether stdout (and stderr: `errTty`) is a terminal, and how wide it is. */
+  terminal(): { tty: boolean; columns: number; rows: number; errTty?: boolean };
+  /** Calls `tick` every `ms` until the returned function is called (the spinner). */
+  every(ms: number, tick: () => void): () => void;
   /** Registers a Ctrl+C handler; returns the function that removes it. */
   onInterrupt(handler: () => void): () => void;
 }
@@ -93,32 +97,40 @@ export async function main(deps: MainDeps): Promise<number> {
   const auth: BearerSource = config.login ? new LoginSession(config.login, { fetch: deps.fetch, now: deps.now, store, sleep: deps.sleep }) : apiKeyAuth(config.apiKey);
   const client = new Client({ apiUrl: config.apiUrl, auth, fetch: deps.fetch });
   const print = (json: boolean, value: unknown, text: string) => deps.stdout(line(json ? JSON.stringify(value, null, 2) : text));
+  const json = "json" in command && command.json;
+  const term = deps.terminal();
+  // Terminal-only table layout; pipes, CI, NO_COLOR and --json keep the plain text.
+  const view = !json && richOn(term.tty, deps.env) ? { palette: palette(colorOn(term.tty, deps.env)), columns: term.columns, now: deps.now() } : undefined;
+  // A spinner on stderr while the API answers: a terminal, not CI, not --json.
+  const spinning = term.errTty === true && !isCi(deps.env) && !json;
+  const spinnerOut = { write: deps.stderr, every: deps.every };
+  const loading = <T>(label: string, work: () => Promise<T>) => (spinning ? withSpinner(spinnerOut, label, work) : work());
 
   try {
     switch (command.kind) {
       case "whoami": {
-        const me = await client.me();
+        const me = await loading("Checking who you are…", () => client.me());
         const via = config.login ? "login" : "api-key";
-        print(command.json, { ...me, auth: via, apiUrl: config.apiUrl }, whoamiText(me, config.apiUrl, config.login ? store.path : null));
+        print(command.json, { ...me, auth: via, apiUrl: config.apiUrl, credentialsFile: config.login ? store.path : null }, whoamiText(me, config.apiUrl, via));
         return EXIT.ok;
       }
       case "projects": {
-        const projects = await client.projects();
-        print(command.json, projects, projectsText(projects, config.appUrl));
+        const projects = await loading("Loading projects…", () => client.projects());
+        print(command.json, projects, projectsText(projects, config.appUrl, view));
         return EXIT.ok;
       }
       case "tests": {
-        const files = await client.testFiles(command.project);
+        const files = await loading("Loading tests…", () => client.testFiles(command.project));
         print(command.json, files, testsText(command.project, files));
         return EXIT.ok;
       }
       case "runs": {
-        const runs = await client.runs(command.project, command.limit);
-        print(command.json, runs, runsText(command.project, runs));
+        const runs = await loading("Loading runs…", () => client.runs(command.project, command.limit));
+        print(command.json, runs, runsText(command.project, runs, view));
         return EXIT.ok;
       }
       case "run":
-        return await runCommand(deps, config, client, command);
+        return await runCommand(deps, config, client, command, spinning ? () => startSpinner(spinnerOut, "Starting runs…") : () => () => {});
       case "hunt":
         return await huntCommand(deps, client, command);
       case "hunt-bug": {
@@ -129,7 +141,7 @@ export async function main(deps: MainDeps): Promise<number> {
           deps.stderr(line(`error: Hunt ${command.sessionId} lists no bug ${command.bugId}. Its bugs and their ids: pluswithai hunt ${command.project} --session ${command.sessionId} --json`));
           return EXIT.usage;
         }
-        print(command.json, bug, bugDetail(palette(deps.terminal().tty && deps.env.NO_COLOR === undefined, colorDepthOf(deps.env.COLORTERM)), bug).join("\n"));
+        print(command.json, bug, bugDetail(palette(colorOn(term.tty, deps.env), colorDepthOf(deps.env.COLORTERM)), bug).join("\n"));
         return EXIT.ok;
       }
       case "hunt-stop": {
@@ -139,7 +151,7 @@ export async function main(deps: MainDeps): Promise<number> {
       }
       case "pull": {
         const dir = command.dir ?? defaultDir(command.project);
-        const pulled = await pullProject(deps, client, command.project, dir);
+        const pulled = await loading(`Downloading ${command.project}…`, () => pullProject(deps, client, command.project, dir));
         print(
           command.json,
           pulled,
@@ -212,15 +224,24 @@ async function runCommand(
   config: Config,
   client: Client,
   command: Extract<Command, { kind: "run" }>,
+  spinner: () => () => void,
 ): Promise<number> {
+  // Until the runs start (finding the tests, starting them): the spinner. Any line printed stops it first.
+  const stop = spinner();
   const outcome = await executeRun(
     {
       client,
       sleep: deps.sleep,
       now: deps.now,
-      onStarted: (runs) => deps.stderr(line(startedLine(command.project, runs.length))),
+      onStarted: (runs) => {
+        stop();
+        deps.stderr(line(startedLine(command.project, runs.length)));
+      },
       onFinished: (r) => deps.stderr(line(progressLine(r))),
-      onNotice: (message) => deps.stderr(line(message)),
+      onNotice: (message) => {
+        stop();
+        deps.stderr(line(message));
+      },
     },
     {
       project: command.project,
@@ -231,7 +252,7 @@ async function runCommand(
       timeoutMs: command.timeoutSec * 1000,
       intervalMs: command.intervalSec * 1000,
     },
-  );
+  ).finally(stop);
 
   if (command.json) deps.stdout(line(JSON.stringify(runJson(outcome, command.project, config.appUrl), null, 2)));
   else deps.stdout(line(summaryText(outcome, command.project, config.appUrl)));
@@ -268,8 +289,7 @@ async function loginCommand(deps: MainDeps, store: CredentialStore, command: Ext
       { fetch: deps.fetch, now: deps.now, log: (t) => deps.stderr(line(t)), openBrowser: deps.openBrowser, callbackServer: deps.callbackServer, store, sleep: deps.sleep },
       { apiUrl, browser: command.browser, timeoutMs: LOGIN_TIMEOUT_MS },
     );
-    const who = `account ${creds.account.userId}${creds.account.email ? ` (${creds.account.email})` : ""}`;
-    deps.stdout(line(`Logged in to ${apiUrl} as ${who}.\nSaved in ${store.path} (readable by you only).`));
+    deps.stdout(line(loginText(creds.account, apiUrl)));
     if (hasApiKey(deps.env)) deps.stderr(line("note: PLUSWITHAI_API_KEY is set, and it wins over this login until you unset it."));
     return EXIT.ok;
   } catch (e) {
@@ -325,17 +345,18 @@ export const HUNT_TICK_MS = 250;
 async function huntCommand(deps: MainDeps, client: Client, command: Extract<Command, { kind: "hunt" }>): Promise<number> {
   const terminal = deps.terminal();
   // CI logs keep every line: no redrawing there, and no colour unless it is a terminal.
-  const ci = !!deps.env.CI && deps.env.CI !== "false" && deps.env.CI !== "0";
+  const ci = isCi(deps.env);
+  const rich = richOn(terminal.tty, deps.env);
   const view = createHuntView({
     write: deps.stdout,
     project: command.project,
     json: command.json,
     live: terminal.tty && !ci,
-    color: terminal.tty && deps.env.NO_COLOR === undefined,
+    color: colorOn(terminal.tty, deps.env),
     // Clickable "▶ video" only where a terminal likely renders OSC 8; CI logs and NO_COLOR get the URL as text.
-    links: terminal.tty && !ci && deps.env.NO_COLOR === undefined,
+    links: rich,
     // The name in block letters: a live, coloured terminal only; truecolor where COLORTERM says so.
-    banner: terminal.tty && !ci && deps.env.NO_COLOR === undefined && !command.json ? colorDepthOf(deps.env.COLORTERM) : null,
+    banner: rich && !command.json ? colorDepthOf(deps.env.COLORTERM) : null,
     depth: colorDepthOf(deps.env.COLORTERM),
     // Not a terminal (a CI log): lines are not wrapped by anyone, so the view may use its full width.
     columns: terminal.tty ? terminal.columns : 100,

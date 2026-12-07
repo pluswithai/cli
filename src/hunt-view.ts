@@ -10,7 +10,8 @@
  * An API key cannot open the app, so the view never links to it: videos are
  * the signed evidence links the API returns.
  */
-import { colorCode, WORDMARK_WIDTH, wordmarkLines, type ColorDepth } from "./wordmark.js";
+import { WORDMARK_WIDTH, wordmarkLines, type ColorDepth } from "./wordmark.js";
+import { ESC, fit, palette, SPINNER, type Paint, type Palette } from "./terminal.js";
 import type { HuntBug, HuntEvent, HuntSnapshot, HuntStart, HuntTeamMember, Severity } from "./client.js";
 import type { HuntView } from "./hunt.js";
 
@@ -43,50 +44,12 @@ export interface ViewOptions {
   warn?(text: string): void;
 }
 
-const ESC = "\u001b[";
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /** Agents the team block lists; the rest are counted on one line. */
 export const TEAM_ROWS = 5;
 /** How long a new bug stays highlighted above the team: about two polls. */
 export const HIGHLIGHT_MS = 5000;
 /** Every line starts this far in. */
 const PAD = "  ";
-
-type Paint = (text: string) => string;
-type SeverityPaint = Record<Severity, Paint>;
-export interface Palette {
-  bold: Paint;
-  dim: Paint;
-  green: Paint;
-  red: Paint;
-  blue: Paint;
-  link: Paint;
-  cyan: Paint;
-  /** The severities' own colours: high red, medium amber, low yellow. */
-  sev: SeverityPaint;
-}
-
-/** high #ef4444, medium #f59e0b, low #eab308. */
-export const SEVERITY_HEX: Record<Severity, string> = { high: "#ef4444", medium: "#f59e0b", low: "#eab308" };
-
-export function palette(color: boolean, depth: ColorDepth = "256"): Palette {
-  const wrap = (open: string) => (text: string) => (color ? `${ESC}${open}m${text}${ESC}0m` : text);
-  const bySev = (paint: (hex: string) => Paint): SeverityPaint => ({
-    high: paint(SEVERITY_HEX.high),
-    medium: paint(SEVERITY_HEX.medium),
-    low: paint(SEVERITY_HEX.low),
-  });
-  return {
-    bold: wrap("1"),
-    dim: wrap("2"),
-    green: wrap("32"),
-    red: wrap("31"),
-    blue: wrap("34"),
-    link: wrap("4;36"),
-    cyan: wrap("36"),
-    sev: bySev((hex) => wrap(colorCode(38, hex, depth))),
-  };
-}
 
 /** mm:ss, or h:mm:ss past an hour. */
 export function clock(ms: number): string {
@@ -183,12 +146,6 @@ export function bugDetail(p: Palette, bug: HuntBug): string[] {
   if (bug.expected) lines.push("", field("expected", bug.expected));
   if (bug.actual) lines.push(field("actual", bug.actual));
   return lines;
-}
-
-/** `text` cut to `max` characters, with an ellipsis when it was longer. */
-export function fit(text: string, max: number): string {
-  if (max < 2) return "";
-  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
 /**

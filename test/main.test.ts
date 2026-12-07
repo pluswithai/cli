@@ -4,6 +4,7 @@ import { VERSION } from "../src/version.js";
 import { run } from "./fixtures.js";
 import type { RunResult } from "../src/client.js";
 import { API, fakeAuthServer } from "./oauth-fake.js";
+import { CLEAR_LINE } from "../src/terminal.js";
 
 const KEY = "pwai_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 
@@ -15,7 +16,7 @@ interface FakeApi {
   route?: (method: string, path: string) => Response | undefined;
   /** Exit code per spawned command ("npm", "npx playwright install", "npx playwright test"). */
   spawn?: (command: string, args: string[]) => number;
-  terminal?: { tty: boolean; columns: number; rows?: number };
+  terminal?: { tty: boolean; columns: number; rows?: number; errTty?: boolean };
   /** What the browser brings back to the login's listener, given the authorize URL; null: it never comes. */
   callback?: (authorize: URL) => Record<string, string> | null;
   /** Whether a browser could be opened. */
@@ -47,6 +48,8 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
   const polls: Record<string, number> = {};
   const interrupts: Array<() => void> = [];
   const opened: string[] = [];
+  let spinnerTicks = 0;
+  let spinnersStopped = 0;
   const replies: Array<{ ok: boolean; message: string }> = [];
   let closed = 0;
   let t = 0;
@@ -126,12 +129,18 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
       return api.spawn?.(command, args) ?? 0;
     },
     terminal: () => ({ rows: 40, ...(api.terminal ?? { tty: false, columns: 80 }) }),
+    // Ticks once at once, so a spinner that is started always draws.
+    every: (_ms, tick) => {
+      spinnerTicks++;
+      tick();
+      return () => { spinnersStopped++; };
+    },
     onInterrupt: (handler) => {
       interrupts.push(handler);
       return () => {};
     },
   };
-  return { deps, out: () => out.join(""), err: () => err.join(""), files, disk, spawned, fetchFn, interrupts, opened, replies, closed: () => closed };
+  return { deps, out: () => out.join(""), err: () => err.join(""), files, disk, spawned, fetchFn, interrupts, opened, replies, closed: () => closed, spinners: () => ({ started: spinnerTicks, stopped: spinnersStopped }) };
 }
 
 describe("main — meta", () => {
@@ -178,13 +187,13 @@ describe("main — read commands", () => {
   it("whoami", async () => {
     const h = harness(["whoami"]);
     expect(await main(h.deps)).toBe(0);
-    expect(h.out()).toContain("account u1");
+    expect(h.out()).toBe("Account  u1\nAuth     API key (PLUSWITHAI_API_KEY)\nAPI      https://api.pluswithai.com\n");
   });
 
   it("whoami --json", async () => {
     const h = harness(["whoami", "--json"]);
     await main(h.deps);
-    expect(JSON.parse(h.out())).toEqual({ userId: "u1", email: null, isAdmin: false, auth: "api-key", apiUrl: "https://api.pluswithai.com" });
+    expect(JSON.parse(h.out())).toEqual({ userId: "u1", email: null, isAdmin: false, auth: "api-key", apiUrl: "https://api.pluswithai.com", credentialsFile: null });
   });
 
   it("projects, as text and JSON", async () => {
@@ -629,7 +638,8 @@ describe("main — login, logout and the stored login", () => {
     expect(h.err()).toContain("Open this page to log in:");
     expect(h.err()).toContain(`${API}/oauth/authorize?`);
     expect(h.opened).toEqual([]);
-    expect(h.out()).toBe(`Logged in to ${API} as account u-login.\nSaved in ${CREDS_FILE} (readable by you only).\n`);
+    // No file path: whoami --json has it.
+    expect(h.out()).toBe("Logged in as account u-login (api.test).\n");
     expect(JSON.parse(disk[CREDS_FILE]!)).toMatchObject({ apiUrl: API, account: { userId: "u-login" } });
     expect(h.closed()).toBe(1);
   });
@@ -639,7 +649,7 @@ describe("main — login, logout and the stored login", () => {
     const h = harness(["login", "--api-url", API], { auth, callback: approving(auth) }, { PLUSWITHAI_API_KEY: undefined });
     expect(await main(h.deps)).toBe(0);
     expect(h.opened).toHaveLength(1);
-    expect(h.out()).toContain("as account u-login (me@example.com).");
+    expect(h.out()).toBe("Logged in as me@example.com (api.test).\n");
   });
 
   it("login with a key set still logs in, and warns that the key wins", async () => {
@@ -671,10 +681,11 @@ describe("main — login, logout and the stored login", () => {
     const state = await loggedIn();
     const who = next(["whoami"], state);
     expect(await main(who.deps)).toBe(0);
-    expect(who.out()).toBe(`Logged in (pluswithai login) as account u-login\nAPI: ${API}\nLogin saved in: ${CREDS_FILE}\n`);
+    expect(who.out()).toBe(`Account  u-login\nAuth     login (pluswithai login)\nAPI      ${API}\n`);
+    expect(who.out()).not.toContain(CREDS_FILE);
     const whoJson = next(["whoami", "--json"], state);
     await main(whoJson.deps);
-    expect(JSON.parse(whoJson.out())).toEqual({ userId: "u-login", email: null, isAdmin: false, auth: "login", apiUrl: API });
+    expect(JSON.parse(whoJson.out())).toEqual({ userId: "u-login", email: null, isAdmin: false, auth: "login", apiUrl: API, credentialsFile: CREDS_FILE });
     const projects = next(["projects", "--json"], state, { PLUSWITHAI_API_KEY: undefined });
     expect(await main(projects.deps)).toBe(0);
     expect(JSON.parse(projects.out())[0].name).toBe("mine");
@@ -820,7 +831,7 @@ describe("main — login, logout and the stored login", () => {
     const state = await loggedIn({ email: "me@example.com" });
     const who = next(["whoami"], state);
     expect(await main(who.deps)).toBe(0);
-    expect(who.out()).toContain("Logged in (pluswithai login) as account u-login (me@example.com)");
+    expect(who.out()).toContain("Email    me@example.com\nAccount  u-login\nAuth     login (pluswithai login)");
     const whoJson = next(["whoami", "--json"], state);
     await main(whoJson.deps);
     expect(JSON.parse(whoJson.out())).toMatchObject({ email: "me@example.com", auth: "login" });
@@ -855,5 +866,96 @@ describe("main — login, logout and the stored login", () => {
     expect(await main(h.deps)).toBe(3);
     expect(h.err()).toBe("error: 429 The login server is limiting requests from this network. Try again in 7 seconds.\n");
     expect(h.disk[CREDS_FILE]).toBe(state.disk[CREDS_FILE]);
+  });
+});
+
+describe("main — a terminal: rich tables and the spinner", () => {
+  const TTY = { tty: true, columns: 100, errTty: true };
+  const strip = (t: string) => t.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "");
+
+  it("projects in a terminal: no empty TITLE, no URL scheme, bold header; the spinner drawn and cleared before the table", async () => {
+    const h = harness(["projects"], { terminal: TTY });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toContain("\u001b[1mNAME\u001b[0m");
+    // The harness clock is at 0, before the project was made: "just now".
+    expect(strip(h.out())).toBe("NAME  URL           CREATED\nshop  shop.example  just now\n");
+    expect(h.err()).toBe(`${CLEAR_LINE}⠋ Loading projects…${CLEAR_LINE}`);
+    expect(h.spinners()).toEqual({ started: 1, stopped: 1 });
+  });
+
+  it.each([
+    ["a pipe", ["projects"], { tty: false, columns: 80, errTty: false }, {}],
+    ["CI", ["projects"], TTY, { CI: "true" }],
+    ["NO_COLOR", ["projects"], TTY, { NO_COLOR: "1" }],
+  ])("%s: exactly the plain table, and no spinner", async (_l, argv, terminal, env) => {
+    const h = harness(argv, { terminal }, env);
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toBe("NAME  TITLE  URL                   CREATED\nshop  -      https://shop.example  2026-01-02\n");
+    if (!("CI" in env) && terminal.errTty) expect(h.spinners().started).toBe(1);
+    else expect(h.err()).toBe("");
+  });
+
+  it("--json: plain JSON, no spinner even on a terminal", async () => {
+    const h = harness(["runs", "-p", "shop", "--json"], { terminal: TTY });
+    expect(await main(h.deps)).toBe(0);
+    expect(JSON.parse(h.out())[0].id).toBe("old");
+    expect(h.err()).toBe("");
+  });
+
+  it("runs, tests and whoami get their own labels; runs are coloured", async () => {
+    const runs = harness(["runs", "-p", "shop"], { terminal: TTY });
+    await main(runs.deps);
+    expect(runs.err()).toContain("Loading runs…");
+    expect(runs.out()).toContain("\u001b[32mpassed\u001b[0m");
+    const tests = harness(["tests", "-p", "shop"], { terminal: TTY, files: ["a.spec.ts"] });
+    await main(tests.deps);
+    expect(tests.err()).toContain("Loading tests…");
+    const who = harness(["whoami"], { terminal: TTY });
+    await main(who.deps);
+    expect(who.err()).toContain("Checking who you are…");
+  });
+
+  it("an API error: the spinner line is cleared before the error", async () => {
+    const h = harness(["projects"], { terminal: TTY, route: () => json({ error: "boom" }, 500) });
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toBe(`${CLEAR_LINE}⠋ Loading projects…${CLEAR_LINE}error: 500 boom\n`);
+  });
+
+  it("pull: a spinner while it downloads", async () => {
+    const h = harness(["pull", "-p", "shop"], { terminal: TTY });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.err()).toContain(`⠋ Downloading shop…${CLEAR_LINE}`);
+  });
+
+  it("run: a spinner until the runs start, stopped before a retry notice and before the started line", async () => {
+    let first = true;
+    const h = harness(["run", "-p", "shop", "-t", "a.spec.ts"], {
+      terminal: TTY,
+      route: (m) => {
+        if (m === "POST" && first) {
+          first = false;
+          return json({ error: "Too many requests", retryAfterSeconds: 1 }, 429);
+        }
+        return undefined;
+      },
+    });
+    expect(await main(h.deps)).toBe(0);
+    const err = h.err();
+    expect(err.startsWith(`${CLEAR_LINE}⠋ Starting runs…${CLEAR_LINE}`)).toBe(true);
+    expect(err.indexOf("retrying in 1s")).toBeGreaterThan(err.indexOf("Starting runs…"));
+    expect(h.spinners()).toEqual({ started: 1, stopped: 1 });
+  });
+
+  it("run without a terminal: no spinner", async () => {
+    const h = harness(["run", "-p", "shop", "-t", "a.spec.ts"]);
+    expect(await main(h.deps)).toBe(0);
+    expect(h.spinners().started).toBe(0);
+  });
+
+  it("FORCE_COLOR into a pipe: the table stays plain text", async () => {
+    const h = harness(["projects"], {}, { FORCE_COLOR: "1" });
+    expect(await main(h.deps)).toBe(0);
+    // A table into a pipe stays plain text whatever the colour: only the layout of a terminal changes it.
+    expect(h.out()).not.toContain("\u001b[");
   });
 });

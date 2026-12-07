@@ -117,6 +117,14 @@ Inside GitHub Actions, the CLI also:
 
 Every command takes `--help`, and every command except `login`, `logout` and `mcp` takes `--json`.
 
+In a terminal, tables have a bold header, coloured run statuses and relative
+dates ("2 weeks ago"), hide columns that are empty in every row, and cut long
+URLs to fit; a spinner on stderr shows while the API answers. Piped, in CI,
+with `NO_COLOR` or with `--json`, the output is the plain text scripts read
+(ISO dates, every column, no colour). `FORCE_COLOR=1` colours piped output.
+`whoami --json` includes `credentialsFile`: where the login is saved (`null`
+with an API key).
+
 ## Run tests on your machine
 
 `pluswithai local` downloads the project's tests, installs Playwright the first

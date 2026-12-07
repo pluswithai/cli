@@ -91,7 +91,17 @@ default `https://pluswithai.com`). Flags beat env; env beats defaults.
 
 `projects`, `tests`, `runs`, `whoami` print a small table / list (or JSON with
 `--json`). `runs --limit` defaults to 10, range 1–100. `whoami` also says how
-the CLI is authenticated (`"auth": "api-key" | "login"` in JSON).
+the CLI is authenticated (`"auth": "api-key" | "login"` in JSON), and
+`--json` adds `credentialsFile` (the saved login's path, `null` with a key);
+the text never prints paths. In a terminal (stdout a TTY, not CI, no
+`NO_COLOR`, no `--json`) tables are laid out for people: bold header, dim
+relative dates, statuses coloured (passed green, failed/error red,
+running/queued yellow), URLs without their scheme, columns empty in every
+row hidden, cuttable columns shortened with "…" to the width. Anywhere else
+the plain text stays byte for byte as before. Colour: never with `NO_COLOR`,
+forced by `FORCE_COLOR`, else only on a terminal (src/terminal.ts, shared
+with `hunt`). A spinner on stderr (a TTY, not CI, not `--json`) covers the
+wait of projects, tests, runs, whoami, pull and the start of run.
 
 ### 2.4 `login` and `logout`
 

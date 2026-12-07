@@ -9,11 +9,9 @@ import {
   createHuntView,
   eventLine,
   findBug,
-  fit,
   headerLines,
   HIGHLIGHT_MS,
   hyperlink,
-  palette,
   rowsOf,
   section,
   statusLine,
@@ -24,6 +22,7 @@ import {
   type ViewOptions,
 } from "../src/hunt-view.js";
 import { START, bug, ev, snap } from "./hunt-fixtures.js";
+import { fit, palette } from "../src/terminal.js";
 
 const p = palette(false);
 const c = palette(true, "truecolor");

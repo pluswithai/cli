@@ -136,11 +136,15 @@ describe("nodeDeps — hunt wiring", () => {
       Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
       Object.defineProperty(process.stdout, "columns", { value: 120, configurable: true });
       Object.defineProperty(process.stdout, "rows", { value: 50, configurable: true });
-      expect(deps.terminal()).toEqual({ tty: true, columns: 120, rows: 50 });
+      expect(deps.terminal()).toMatchObject({ tty: true, columns: 120, rows: 50 });
+      expect(typeof deps.terminal().errTty).toBe("boolean");
       Object.defineProperty(process.stdout, "isTTY", { value: undefined, configurable: true });
       Object.defineProperty(process.stdout, "columns", { value: undefined, configurable: true });
       Object.defineProperty(process.stdout, "rows", { value: undefined, configurable: true });
-      expect(deps.terminal()).toEqual({ tty: false, columns: 80, rows: 24 });
+      expect(deps.terminal()).toMatchObject({ tty: false, columns: 80, rows: 24 });
+      Object.defineProperty(process.stdout, "columns", { value: 0, configurable: true });
+      Object.defineProperty(process.stdout, "rows", { value: 0, configurable: true });
+      expect(deps.terminal()).toMatchObject({ columns: 80, rows: 24 });
     } finally {
       if (tty) Object.defineProperty(process.stdout, "isTTY", tty);
       else delete (process.stdout as { isTTY?: boolean }).isTTY;
@@ -161,6 +165,20 @@ describe("nodeDeps — hunt wiring", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     stop();
     expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});
+
+describe("nodeDeps — spinner clock", () => {
+  it("ticks every few milliseconds until stopped", async () => {
+    const deps = nodeDeps({ argv: [], env: {} });
+    let n = 0;
+    const stop = deps.every(5, () => n++);
+    await new Promise((r) => setTimeout(r, 40));
+    stop();
+    const seen = n;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toBeGreaterThan(1);
+    expect(n).toBe(seen);
   });
 });
 
