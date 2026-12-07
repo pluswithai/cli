@@ -254,7 +254,7 @@ describe("tables for read commands", () => {
   it("login: the email, and the API's host only when it is not production", () => {
     expect(loginText({ userId: "u1", email: "a@b.com" }, "https://api.pluswithai.com")).toBe("Logged in as a@b.com.");
     expect(loginText({ userId: "u1", email: "a@b.com" }, "https://api-dev.pluswithai.com")).toBe("Logged in as a@b.com (api-dev.pluswithai.com).");
-    expect(loginText({ userId: "u1", email: null }, "http://localhost:8815")).toBe("Logged in as account u1 (localhost:8815).");
+    expect(loginText({ userId: "u1", email: null }, "http://localhost:8787")).toBe("Logged in as account u1 (localhost:8787).");
   });
 });
 

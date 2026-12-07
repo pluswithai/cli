@@ -141,8 +141,8 @@ describe("parseCommand — read commands", () => {
   });
   it("login: the browser by default, --no-browser, --api-url; logout takes nothing", () => {
     expect(parseCommand(["login"])).toEqual({ kind: "login", global: {}, browser: true });
-    expect(parseCommand(["login", "--no-browser", "--api-url", "http://localhost:8815"])).toEqual({
-      kind: "login", global: { apiUrl: "http://localhost:8815" }, browser: false,
+    expect(parseCommand(["login", "--no-browser", "--api-url", "http://localhost:8787"])).toEqual({
+      kind: "login", global: { apiUrl: "http://localhost:8787" }, browser: false,
     });
     expect(parseCommand(["login", "--help"])).toEqual({ kind: "help", topic: "login" });
     expect(() => parseCommand(["login", "--json"])).toThrow(UsageError);

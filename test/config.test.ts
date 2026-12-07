@@ -76,21 +76,21 @@ describe("redact", () => {
 });
 
 describe("resolveConfig — the stored login", () => {
-  const login = { apiUrl: "http://localhost:8815", accessToken: "pwao_x" } as Credentials;
+  const login = { apiUrl: "http://localhost:8787", accessToken: "pwao_x" } as Credentials;
 
   it("the key always wins over a login", () => {
     expect(resolveConfig({}, { PLUSWITHAI_API_KEY: KEY }, login)).toEqual({ apiKey: KEY, apiUrl: DEFAULT_API_URL, appUrl: DEFAULT_APP_URL });
   });
 
   it("without a key, the login and its API", () => {
-    expect(resolveConfig({}, {}, login)).toEqual({ apiKey: "", apiUrl: "http://localhost:8815", appUrl: DEFAULT_APP_URL, login });
-    expect(resolveConfig({ apiUrl: "http://localhost:8815/" }, {}, login).login).toBe(login);
-    expect(resolveConfig({}, { PLUSWITHAI_API_URL: "http://localhost:8815", PLUSWITHAI_API_KEY: " " }, login).login).toBe(login);
+    expect(resolveConfig({}, {}, login)).toEqual({ apiKey: "", apiUrl: "http://localhost:8787", appUrl: DEFAULT_APP_URL, login });
+    expect(resolveConfig({ apiUrl: "http://localhost:8787/" }, {}, login).login).toBe(login);
+    expect(resolveConfig({}, { PLUSWITHAI_API_URL: "http://localhost:8787", PLUSWITHAI_API_KEY: " " }, login).login).toBe(login);
   });
 
   it("another API needs its own login", () => {
     expect(() => resolveConfig({}, { PLUSWITHAI_API_URL: "https://api.pluswithai.com" }, login)).toThrow(
-      'You are logged in to http://localhost:8815, not https://api.pluswithai.com. Run "pluswithai login --api-url https://api.pluswithai.com", or set PLUSWITHAI_API_KEY.',
+      'You are logged in to http://localhost:8787, not https://api.pluswithai.com. Run "pluswithai login --api-url https://api.pluswithai.com", or set PLUSWITHAI_API_KEY.',
     );
   });
 
