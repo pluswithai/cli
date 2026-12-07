@@ -8,12 +8,16 @@
  * to stderr. Requests are relayed concurrently, so a long run_tests never
  * holds up a ping.
  */
+import { ApiError, fetchWithBearer, type BearerSource } from "./client.js";
 import { redact } from "./config.js";
 import { VERSION } from "./version.js";
 
 export interface ProxyDeps {
   apiUrl: string;
-  apiKey: string;
+  /** The API key, or the stored login (refreshed on its own). */
+  auth: BearerSource;
+  /** What to tell a client whose request got a 401. */
+  unauthorizedHint: string;
   fetch: typeof fetch;
   /** Writes one protocol line (no trailing newline). */
   write(line: string): void;
@@ -37,7 +41,7 @@ export function createMcpProxy(deps: ProxyDeps) {
     (Array.isArray(payload) ? payload : [payload]).filter((m) => m.id !== undefined && m.id !== null).map((m) => m.id!);
 
   const fail = (payload: Message | Message[], message: string) => {
-    const clean = redact(message, deps.apiKey);
+    const clean = redact(message);
     const ids = idsOf(payload);
     if (ids.length === 0) deps.log(clean);
     for (const id of ids) emit({ jsonrpc: "2.0", id, error: { code: UPSTREAM_ERROR, message: clean } });
@@ -59,7 +63,6 @@ export function createMcpProxy(deps: ProxyDeps) {
     }
 
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${deps.apiKey}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "User-Agent": `pluswithai-cli/${VERSION} (mcp)`,
@@ -69,9 +72,11 @@ export function createMcpProxy(deps: ProxyDeps) {
     const doFetch = deps.fetch;
     let res: Response;
     try {
-      res = await doFetch(endpoint, { method: "POST", headers, body: line });
+      res = await fetchWithBearer(doFetch, deps.auth, endpoint, { method: "POST", headers, body: line });
     } catch (e) {
-      fail(payload, `Pluswithai: Could not reach ${host}: ${e instanceof Error ? e.message : String(e)}`);
+      // The login could not give a token: its message already says why.
+      if (e instanceof ApiError) fail(payload, `Pluswithai: ${e.message}${e.status === 401 ? ` ${deps.unauthorizedHint}` : ""}`);
+      else fail(payload, `Pluswithai: Could not reach ${host}: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
 
@@ -85,7 +90,9 @@ export function createMcpProxy(deps: ProxyDeps) {
       } catch {
         detail = "";
       }
-      const hint = res.status === 401 ? ". Check PLUSWITHAI_API_KEY." : "";
+      const hint = res.status === 401 ? `. ${deps.unauthorizedHint}` : "";
+      // Its own period goes: the hint below adds one.
+      if (res.status === 401 && deps.auth.unauthorized) detail = deps.auth.unauthorized.replace(/\.$/, "");
       fail(payload, `Pluswithai: ${res.status} ${detail || res.statusText || "request failed"}${hint}`);
       return;
     }

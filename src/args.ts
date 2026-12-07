@@ -4,8 +4,8 @@
  */
 import { parseArgs, type ParseArgsConfig } from "node:util";
 
-export type CommandName = "run" | "hunt" | "local" | "pull" | "projects" | "tests" | "runs" | "whoami" | "mcp";
-const COMMANDS: readonly CommandName[] = ["run", "hunt", "local", "pull", "projects", "tests", "runs", "whoami", "mcp"];
+export type CommandName = "run" | "hunt" | "local" | "pull" | "projects" | "tests" | "runs" | "login" | "logout" | "whoami" | "mcp";
+const COMMANDS: readonly CommandName[] = ["run", "hunt", "local", "pull", "projects", "tests", "runs", "login", "logout", "whoami", "mcp"];
 
 export interface GlobalFlags {
   apiUrl?: string;
@@ -60,6 +60,8 @@ export type Command =
   | { kind: "projects"; global: GlobalFlags; json: boolean }
   | { kind: "tests"; global: GlobalFlags; project: string; json: boolean }
   | { kind: "runs"; global: GlobalFlags; project: string; limit: number; json: boolean }
+  | { kind: "login"; global: GlobalFlags; browser: boolean }
+  | { kind: "logout" }
   | { kind: "whoami"; global: GlobalFlags; json: boolean }
   | { kind: "mcp"; global: GlobalFlags };
 
@@ -126,6 +128,8 @@ const OPTIONS: Record<CommandName, Options> = {
   projects: GLOBAL,
   tests: { ...GLOBAL, ...PROJECT },
   runs: { ...GLOBAL, ...PROJECT, limit: { type: "string" } },
+  login: { "api-url": GLOBAL["api-url"]!, help: GLOBAL.help!, "no-browser": { type: "boolean" } },
+  logout: { help: GLOBAL.help! },
   whoami: GLOBAL,
   mcp: { "api-url": GLOBAL["api-url"]!, help: GLOBAL.help! },
 };
@@ -297,6 +301,10 @@ export function parseCommand(argv: string[]): Command {
       }
       return { kind: "runs", global, project: needProject(), limit, json };
     }
+    case "login":
+      return { kind: "login", global, browser: values["no-browser"] !== true };
+    case "logout":
+      return { kind: "logout" };
     case "whoami":
       return { kind: "whoami", global, json };
     case "mcp":
@@ -435,9 +443,39 @@ Use a key with Agent access to get every tool. Logs go to stderr.
 Options:
   --api-url <url>   API base URL (env PLUSWITHAI_API_URL)
   -h, --help        Show help`,
+  login: `Usage: pluswithai login [--no-browser] [--api-url <url>]
+
+Log in with your browser, so commands run as you without an API key. Opens
+the app, where you approve "Pluswithai CLI"; the CLI waits up to 5 minutes.
+The login is saved, readable by you only, in
+$XDG_CONFIG_HOME/pluswithai/credentials.json (default ~/.config/pluswithai;
+%APPDATA%\\pluswithai on Windows) and refreshes itself.
+
+PLUSWITHAI_API_KEY, when set, always wins over the login (CI keeps using it).
+
+Options:
+  --no-browser      Only print the page to open (e.g. over SSH; the browser
+                    must run on this machine, it returns to 127.0.0.1)
+  --api-url <url>   API to log in to (env PLUSWITHAI_API_URL, default https://api.pluswithai.com)
+  -h, --help        Show help
+
+Exit codes:
+  0  logged in   1  cancelled or refused in the browser
+  3  Pluswithai or network error   4  timed out waiting for the browser`,
+  logout: `Usage: pluswithai logout
+
+Revoke the login "pluswithai login" saved on this machine on the server,
+and delete it here. If the server cannot be reached the login is still
+deleted here, and the CLI says where to end it in the app.
+Does not touch PLUSWITHAI_API_KEY.
+
+Options:
+  -h, --help   Show help`,
   whoami: `Usage: pluswithai whoami [--json]
 
-Check that the API key works and show which account it belongs to.
+Show which account the CLI acts as (email and account id), and how it is
+authenticated: PLUSWITHAI_API_KEY, or the login from "pluswithai login".
+With --json, credentialsFile is where the login is saved (null with a key).
 
 ${GLOBAL_HELP}`,
 };
@@ -456,11 +494,15 @@ Commands:
   projects   List your projects
   tests      List a project's test files
   runs       Show a project's recent runs
-  whoami     Check the API key
+  login      Log in with your browser (no API key needed)
+  logout     Delete the saved login
+  whoami     Show the account and how the CLI is authenticated
   mcp        Serve Pluswithai's MCP tools over stdio (for AI agents)
 
 Authentication:
-  Set PLUSWITHAI_API_KEY to a key from the app's API keys page.
+  On your machine: pluswithai login (opens the browser).
+  In CI and scripts: set PLUSWITHAI_API_KEY to a key from the app's API keys
+  page. When set, the key always wins over a login.
 
 Run "pluswithai <command> --help" for a command's options.`;
 }

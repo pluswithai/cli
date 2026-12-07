@@ -14,9 +14,11 @@ import {
   table,
   testsText,
   whoamiText,
+  loginText,
 } from "../src/report.js";
 import type { RunOutcome } from "../src/run.js";
 import { run } from "./fixtures.js";
+import { palette } from "../src/terminal.js";
 
 const APP = "https://pluswithai.com";
 
@@ -241,10 +243,18 @@ describe("tables for read commands", () => {
   });
 
   it("whoami", () => {
-    expect(whoamiText({ userId: "u1", email: null }, "https://api.pluswithai.com")).toBe(
-      "Authenticated with an API key as account u1\nAPI: https://api.pluswithai.com",
+    expect(whoamiText({ userId: "u1", email: null }, "https://api.pluswithai.com", "api-key")).toBe(
+      "Account  u1\nAuth     API key (PLUSWITHAI_API_KEY)\nAPI      https://api.pluswithai.com",
     );
-    expect(whoamiText({ userId: "u1", email: "a@b.c" }, "https://x")).toContain("account u1 (a@b.c)");
+    expect(whoamiText({ userId: "u1", email: "a@b.c" }, "https://x", "login")).toBe(
+      "Email    a@b.c\nAccount  u1\nAuth     login (pluswithai login)\nAPI      https://x",
+    );
+  });
+
+  it("login: the email, and the API's host only when it is not production", () => {
+    expect(loginText({ userId: "u1", email: "a@b.com" }, "https://api.pluswithai.com")).toBe("Logged in as a@b.com.");
+    expect(loginText({ userId: "u1", email: "a@b.com" }, "https://api-dev.pluswithai.com")).toBe("Logged in as a@b.com (api-dev.pluswithai.com).");
+    expect(loginText({ userId: "u1", email: null }, "http://localhost:8787")).toBe("Logged in as account u1 (localhost:8787).");
   });
 });
 
@@ -298,5 +308,59 @@ describe("environment in reports", () => {
     expect(summaryText(plain, "shop", APP)).toContain("Pluswithai · shop: 1 passed");
     expect(markdownSummary(plain, "shop", APP)).not.toContain("Ran against");
     expect(runJson(plain, "shop", APP)).toMatchObject({ environment: "production", baseUrl: null });
+  });
+});
+
+describe("tables in a terminal (TableView)", () => {
+  const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+  const strip = (t: string) => t.replace(/\u001b\[[0-9;]*m/g, "");
+  const view = (columns = 200, color = true) => ({ palette: palette(color), columns, now });
+  const projects = [
+    { name: "shop", url: "https://shop.example.com/store", createdAt: new Date(now - 14 * 86400_000).toISOString() },
+    { name: "blog", url: "http://blog.example", createdAt: "" },
+  ];
+
+  it("plain output (no view) is exactly what scripts read today, TITLE and ISO dates included", () => {
+    expect(projectsText(projects)).toBe(
+      "NAME  TITLE  URL                             CREATED\n" +
+        "shop  -      https://shop.example.com/store  2026-11-22\n" +
+        "blog  -      http://blog.example             -",
+    );
+  });
+
+  it("hides columns empty in every row, drops the URL scheme, relative dates, bold header", () => {
+    const text = projectsText(projects, undefined, view());
+    expect(strip(text)).toBe("NAME  URL                     CREATED\nshop  shop.example.com/store  2 weeks ago\nblog  blog.example            -");
+    expect(text).toContain("\u001b[1mNAME\u001b[0m");
+    expect(text).toContain("\u001b[2m2 weeks ago\u001b[0m");
+    // A column with one real value is kept.
+    expect(strip(projectsText([...projects, { name: "x", url: "u", createdAt: "", displayName: "X shop" }], undefined, view()))).toContain("TITLE");
+  });
+
+  it("cuts the widest cuttable column with … to fit the terminal; never below 8; stops when nothing can shrink", () => {
+    const long = [{ name: "shop", url: `https://${"a".repeat(60)}.example`, createdAt: projects[0]!.createdAt }];
+    const text = strip(projectsText(long, undefined, view(40)));
+    for (const row of text.split("\n")) expect(row.trimEnd().length).toBeLessThanOrEqual(40);
+    expect(text).toContain("…");
+    // Two cuttable columns: the wider loses first, then they shrink in turn.
+    const both = strip(projectsText([{ ...long[0]!, displayName: "T".repeat(40) }], undefined, view(70)));
+    for (const row of both.split("\n")) expect(row.trimEnd().length).toBeLessThanOrEqual(70);
+    expect(both.split("\n")[1]).toMatch(/T+…  a+…/);
+    const tiny = strip(projectsText(long, undefined, view(5)));
+    expect(tiny.split("\n")[1]).toContain("aaaaaaa…");
+  });
+
+  it("runs: statuses coloured (passed green, failed and error red, running and queued yellow), relative start", () => {
+    const statuses = ["passed", "failed", "error", "running", "queued"] as const;
+    const runs = statuses.map((status, i) => run({ id: `r${i}`, status, timestamp: now - 3600_000 }));
+    const text = runsText("shop", runs, view());
+    expect(text).toContain("\u001b[32mpassed\u001b[0m");
+    expect(text).toContain("\u001b[31mfailed\u001b[0m");
+    expect(text).toContain("\u001b[31merror\u001b[0m");
+    expect(text).toContain("\u001b[33mrunning\u001b[0m");
+    expect(text).toContain("\u001b[33mqueued\u001b[0m");
+    expect(strip(text)).toContain("1 hour ago");
+    expect(strip(runsText("shop", runs, view(200, false)))).toBe(strip(text));
+    expect(runsText("shop", runs, view(200, false))).not.toContain("\u001b[");
   });
 });

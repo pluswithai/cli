@@ -1,10 +1,13 @@
 /** The real process behind MainDeps: Node's fetch, streams, clock and files. */
 import { spawn } from "node:child_process";
-import { access, appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import type { MainDeps } from "./main.js";
 import type { Env } from "./config.js";
+import { credentialsPath } from "./credentials.js";
+import { openBrowser, startCallbackServer } from "./loopback.js";
 
 export function nodeDeps(proc: { argv: string[]; env: Env; stdin?: NodeJS.ReadableStream }): MainDeps {
   return {
@@ -31,7 +34,23 @@ export function nodeDeps(proc: { argv: string[]; env: Env; stdin?: NodeJS.Readab
       await writeFile(path, bytes);
     },
     remove: (path) => rm(path, { force: true }),
-    terminal: () => ({ tty: process.stdout.isTTY === true, columns: process.stdout.columns ?? 80, rows: process.stdout.rows ?? 24 }),
+    credentialsFile: credentialsPath(proc.env, process.platform, homedir()),
+    writePrivate: async (path, data) => {
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      // Written aside, then renamed: another pluswithai process never reads half a file.
+      const tmp = `${path}.${process.pid}.tmp`;
+      await writeFile(tmp, data, { mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, path);
+    },
+    openBrowser: (url) => openBrowser(url, process.platform, proc.env),
+    callbackServer: startCallbackServer,
+    // 0 is "unknown" too (a pseudo-terminal with no size, e.g. `script`): never lay text out in zero columns.
+    terminal: () => ({ tty: process.stdout.isTTY === true, columns: process.stdout.columns || 80, rows: process.stdout.rows || 24, errTty: process.stderr.isTTY === true }),
+    every: (ms, tick) => {
+      const timer = setInterval(tick, ms);
+      return () => clearInterval(timer);
+    },
     onInterrupt: (handler) => {
       // While a hunt is followed, Ctrl+C stops following instead of killing the process mid-line.
       const listener = () => handler();

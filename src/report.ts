@@ -5,7 +5,8 @@
  * the read commands.
  */
 import type { Me, Project, RunResult, RunStatus } from "./client.js";
-import { DEFAULT_APP_URL } from "./config.js";
+import { DEFAULT_API_URL, DEFAULT_APP_URL } from "./config.js";
+import { fit, relativeTime, type Palette } from "./terminal.js";
 import type { RunOutcome } from "./run.js";
 
 export function formatDuration(ms: number): string {
@@ -186,12 +187,97 @@ export function table(rows: string[][]): string {
     .join("\n");
 }
 
-export function projectsText(projects: Project[], appUrl: string = DEFAULT_APP_URL): string {
+/** How a table looks in a terminal (richOn); without one, the plain text scripts already read. */
+export interface TableView {
+  palette: Palette;
+  /** Terminal width: wide cells are cut to fit. */
+  columns: number;
+  /** For relative dates. */
+  now: number;
+}
+
+interface Column<T> {
+  title: string;
+  /** The cell as plain output has always printed it. */
+  plain(row: T): string;
+  kind?: "url" | "date" | "status";
+  /** Date columns: the moment, or null. */
+  at?(row: T): number | null;
+  /** May be cut with "…" when the table is wider than the terminal. */
+  shrink?: boolean;
+}
+
+/** A cut column never gets narrower than this. */
+const MIN_CUT = 8;
+const SEP = "  ";
+
+function richCell<T>(col: Column<T>, row: T, now: number): string {
+  if (col.kind === "date") {
+    const at = col.at!(row);
+    return at === null ? "-" : relativeTime(at, now);
+  }
+  const text = col.plain(row);
+  return col.kind === "url" ? text.replace(/^https?:\/\//, "") : text;
+}
+
+/** Run statuses in a terminal: passed green, failed and error red, still going yellow. */
+const STATUS_PAINT: Record<RunStatus, "green" | "red" | "yellow"> = { passed: "green", failed: "red", error: "red", running: "yellow", queued: "yellow" };
+
+function paintCell(p: Palette, kind: Column<unknown>["kind"], text: string, value: string): string {
+  if (kind === "date") return p.dim(text);
+  return kind === "status" ? p[STATUS_PAINT[value as RunStatus]](text) : text;
+}
+
+/**
+ * Plain (no view): exactly what the CLI has always printed. In a terminal:
+ * bold header, dim relative dates, coloured statuses, URLs without their
+ * scheme, columns empty in every row hidden, wide columns cut to the width.
+ */
+function renderTable<T>(cols: Column<T>[], items: T[], view?: TableView): string {
+  if (!view) return table([cols.map((c) => c.title), ...items.map((r) => cols.map((c) => c.plain(r)))]);
+  const all = cols.map((c) => ({ col: c as Column<unknown>, cells: items.map((r) => richCell(c, r, view.now)) }));
+  const shown = all.filter((c) => c.cells.some((v) => v !== "" && v !== "-"));
+  const widths = shown.map((c) => Math.max(c.col.title.length, ...c.cells.map((v) => v.length)));
+  const total = () => widths.reduce((a, b) => a + b, 0) + SEP.length * (widths.length - 1);
+  while (total() > view.columns) {
+    // The widest column that may be cut loses one character, until the table fits or none can shrink.
+    let widest = -1;
+    shown.forEach((c, i) => {
+      if (c.col.shrink && widths[i]! > MIN_CUT && (widest < 0 || widths[i]! > widths[widest]!)) widest = i;
+    });
+    if (widest < 0) break;
+    widths[widest]!--;
+  }
+  const p = view.palette;
+  const line = (cells: string[], paint: (text: string, i: number) => string) =>
+    cells.map((v, i) => {
+      const text = fit(v, widths[i]!);
+      const pad = i === cells.length - 1 ? "" : " ".repeat(widths[i]! - text.length);
+      return paint(text, i) + pad;
+    }).join(SEP);
+  const head = line(shown.map((c) => c.col.title), (text) => p.bold(text));
+  const body = items.map((_, r) => line(shown.map((c) => c.cells[r]!), (text, i) => paintCell(p, shown[i]!.col.kind, text, shown[i]!.cells[r]!)));
+  return [head, ...body].join("\n");
+}
+
+const isoDay = (iso: string) => (iso ? iso.slice(0, 10) : "-");
+const parsed = (iso: string) => {
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+};
+
+export function projectsText(projects: Project[], appUrl: string = DEFAULT_APP_URL, view?: TableView): string {
   if (projects.length === 0) return `No projects yet. Create one at ${appUrl}/app`;
-  return table([
-    ["NAME", "TITLE", "URL", "CREATED"],
-    ...projects.map((p) => [p.name, p.displayName || "-", p.url, p.createdAt ? p.createdAt.slice(0, 10) : "-"]),
-  ]);
+  return renderTable<Project>(
+    [
+      { title: "NAME", plain: (p) => p.name },
+      { title: "TITLE", plain: (p) => p.displayName || "-", shrink: true },
+      { title: "URL", plain: (p) => p.url, kind: "url", shrink: true },
+      { title: "CREATED", plain: (p) => isoDay(p.createdAt), kind: "date", at: (p) => parsed(p.createdAt) },
+    ],
+    projects,
+    view,
+  );
 }
 
 export function testsText(project: string, files: string[]): string {
@@ -203,21 +289,34 @@ const startedAt = (ms: number) => {
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)}Z`;
 };
 
-export function runsText(project: string, runs: RunResult[]): string {
+export function runsText(project: string, runs: RunResult[], view?: TableView): string {
   if (runs.length === 0) return `No runs yet in ${project}.`;
-  return table([
-    ["ID", "STATUS", "TESTS", "DURATION", "TRIGGER", "STARTED"],
-    ...runs.map((r) => [
-      r.id,
-      r.status,
-      r.testFiles.length === 1 ? r.testFiles[0]! : `${r.testFiles.length} files`,
-      formatDuration(r.duration),
-      r.scheduled ? "scheduled" : "manual",
-      startedAt(r.timestamp),
-    ]),
-  ]);
+  return renderTable<RunResult>(
+    [
+      { title: "ID", plain: (r) => r.id },
+      { title: "STATUS", plain: (r) => r.status, kind: "status" },
+      { title: "TESTS", plain: (r) => (r.testFiles.length === 1 ? r.testFiles[0]! : `${r.testFiles.length} files`), shrink: true },
+      { title: "DURATION", plain: (r) => formatDuration(r.duration) },
+      { title: "TRIGGER", plain: (r) => (r.scheduled ? "scheduled" : "manual") },
+      { title: "STARTED", plain: (r) => startedAt(r.timestamp), kind: "date", at: (r) => r.timestamp },
+    ],
+    runs,
+    view,
+  );
 }
 
-export function whoamiText(me: Pick<Me, "userId" | "email">, apiUrl: string): string {
-  return `Authenticated with an API key as account ${me.userId}${me.email ? ` (${me.email})` : ""}\nAPI: ${apiUrl}`;
+/** What `whoami` prints: who, which account, how the CLI is authenticated, and which API. No file paths (--json has them). */
+export function whoamiText(me: Pick<Me, "userId" | "email">, apiUrl: string, source: "login" | "api-key"): string {
+  return [
+    ...(me.email ? [`Email    ${me.email}`] : []),
+    `Account  ${me.userId}`,
+    `Auth     ${source === "login" ? "login (pluswithai login)" : "API key (PLUSWITHAI_API_KEY)"}`,
+    `API      ${apiUrl}`,
+  ].join("\n");
+}
+
+/** After `pluswithai login`: "Logged in as a@b.com." — with the API's host when it is not production. */
+export function loginText(account: { userId: string; email: string | null }, apiUrl: string): string {
+  const who = account.email ?? `account ${account.userId}`;
+  return `Logged in as ${who}${apiUrl === DEFAULT_API_URL ? "" : ` (${new URL(apiUrl).host})`}.`;
 }

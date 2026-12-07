@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -136,11 +136,15 @@ describe("nodeDeps — hunt wiring", () => {
       Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
       Object.defineProperty(process.stdout, "columns", { value: 120, configurable: true });
       Object.defineProperty(process.stdout, "rows", { value: 50, configurable: true });
-      expect(deps.terminal()).toEqual({ tty: true, columns: 120, rows: 50 });
+      expect(deps.terminal()).toMatchObject({ tty: true, columns: 120, rows: 50 });
+      expect(typeof deps.terminal().errTty).toBe("boolean");
       Object.defineProperty(process.stdout, "isTTY", { value: undefined, configurable: true });
       Object.defineProperty(process.stdout, "columns", { value: undefined, configurable: true });
       Object.defineProperty(process.stdout, "rows", { value: undefined, configurable: true });
-      expect(deps.terminal()).toEqual({ tty: false, columns: 80, rows: 24 });
+      expect(deps.terminal()).toMatchObject({ tty: false, columns: 80, rows: 24 });
+      Object.defineProperty(process.stdout, "columns", { value: 0, configurable: true });
+      Object.defineProperty(process.stdout, "rows", { value: 0, configurable: true });
+      expect(deps.terminal()).toMatchObject({ columns: 80, rows: 24 });
     } finally {
       if (tty) Object.defineProperty(process.stdout, "isTTY", tty);
       else delete (process.stdout as { isTTY?: boolean }).isTTY;
@@ -161,5 +165,49 @@ describe("nodeDeps — hunt wiring", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     stop();
     expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});
+
+describe("nodeDeps — spinner clock", () => {
+  it("ticks every few milliseconds until stopped", async () => {
+    const deps = nodeDeps({ argv: [], env: {} });
+    let n = 0;
+    const stop = deps.every(5, () => n++);
+    await new Promise((r) => setTimeout(r, 40));
+    stop();
+    const seen = n;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toBeGreaterThan(1);
+    expect(n).toBe(seen);
+  });
+});
+
+describe("nodeDeps — login", () => {
+  it("keeps the login under XDG_CONFIG_HOME", () => {
+    expect(nodeDeps({ argv: [], env: { XDG_CONFIG_HOME: "/xdg" } }).credentialsFile).toBe("/xdg/pluswithai/credentials.json");
+  });
+
+  it("writes the login readable by its owner only (0600, folder 0700), replacing the file whole", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pwai-creds-"));
+    const file = join(dir, "pluswithai", "credentials.json");
+    const deps = nodeDeps({ argv: [], env: {} });
+    await deps.writePrivate(file, "{}");
+    await deps.writePrivate(file, '{"a":1}');
+    expect(readFileSync(file, "utf8")).toBe('{"a":1}');
+    if (process.platform !== "win32") {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir, "pluswithai")).mode & 0o777).toBe(0o700);
+    }
+  });
+
+  it("opens the browser with $BROWSER (here a command that does nothing), false when it cannot start", async () => {
+    expect(await nodeDeps({ argv: [], env: { BROWSER: "true" } }).openBrowser("http://127.0.0.1:1/x")).toBe(true);
+    expect(await nodeDeps({ argv: [], env: { BROWSER: "pwai-no-such-browser-xyz" } }).openBrowser("http://x")).toBe(false);
+  });
+
+  it("starts the loopback listener", async () => {
+    const server = await nodeDeps({ argv: [], env: {} }).callbackServer();
+    expect(server.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    await server.close();
   });
 });
