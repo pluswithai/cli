@@ -1,7 +1,7 @@
 {
   "name": "@pluswithai/cli",
-  "version": "0.6.0",
-  "description": "Run Pluswithai tests from CI and the terminal.",
+  "version": "0.7.0",
+  "description": "Run Pluswithai tests, start AI bug hunts and share your own devices from the terminal or CI.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,17 +16,22 @@
   },
   "files": [
     "dist",
+    "assets",
     "README.md",
-    "LICENSE"
+    "CHANGELOG.md",
+    "LICENSE",
+    "npm-shrinkwrap.json"
   ],
   "engines": {
-    "node": ">=18.3"
+    "node": ">=20.9"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p .",
+    "lint": "eslint .",
     "test": "npm run build && vitest run --coverage",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test"
   },
   "keywords": [
     "pluswithai",
@@ -41,10 +46,21 @@
     "access": "public"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^20.19.43",
-    "@vitest/coverage-v8": "^4.1.11",
+    "@types/ws": "^8.18.1",
+    "@vitest/coverage-v8": "^4.1.12",
+    "eslint": "^9.39.5",
+    "globals": "^16.5.0",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.11",
-    "yaml": "^2.9.1"
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^4.1.12"
+  },
+  "dependencies": {
+    "ws": "8.23.1",
+    "yaml": "2.9.1"
+  },
+  "optionalDependencies": {
+    "sharp": "0.35.6"
   }
 }

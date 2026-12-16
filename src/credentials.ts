@@ -3,7 +3,7 @@
  * by its owner only (0600 in a 0700 folder). PLUSWITHAI_API_KEY, when set,
  * always wins over it, so CI never depends on this file.
  */
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import type { Env } from "./config.js";
 
 export interface Credentials {
@@ -21,14 +21,18 @@ export interface Credentials {
   revocationEndpoint: string | null;
   account: { userId: string; email: string | null };
   savedAt: number;
+  /** This machine's identity for "pluswithai device connect" (kept across refreshes). */
+  machineId?: string;
 }
 
 /**
  * $XDG_CONFIG_HOME/pluswithai, else %APPDATA%\pluswithai on Windows, else
  * ~/.config/pluswithai (macOS too, like gh and most developer CLIs).
+ * A relative XDG_CONFIG_HOME is ignored, as the XDG spec says.
  */
 export function credentialsPath(env: Env, platform: string, home: string): string {
-  const base = env.XDG_CONFIG_HOME || (platform === "win32" ? env.APPDATA || join(home, "AppData", "Roaming") : join(home, ".config"));
+  const xdg = env.XDG_CONFIG_HOME && (platform === "win32" ? win32 : posix).isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : "";
+  const base = xdg || (platform === "win32" ? env.APPDATA || join(home, "AppData", "Roaming") : join(home, ".config"));
   return join(base, "pluswithai", "credentials.json");
 }
 

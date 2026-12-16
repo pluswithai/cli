@@ -1,5 +1,5 @@
 /**
- * Everything the CLI prints or writes, as pure functions (SPEC.md §2):
+ * Everything the CLI prints or writes, as pure functions:
  * progress lines, the text summary, the GitHub step summary (Markdown),
  * GitHub annotations, JUnit XML, the --json document and the tables of
  * the read commands.

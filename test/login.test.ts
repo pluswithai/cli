@@ -33,7 +33,7 @@ function harness(opts: FakeAuthOptions & { browser?: Browser; opens?: boolean; p
   const callback: CallbackServer = {
     redirectUri: `http://127.0.0.1:${opts.port ?? 50123}/callback`,
     wait: async (_ms, reply) => {
-      const authorize = new URL(logs.join("\n").match(/http:\/\/api\.test\/oauth\/authorize\S+/)![0]);
+      const authorize = new URL(logs.join("\n").match(/https:\/\/api\.test\/oauth\/authorize\S+/)![0]);
       const fields = (opts.browser ?? approves)(authorize, server);
       if (!fields) return null;
       const q = new URLSearchParams(fields);
@@ -62,7 +62,7 @@ describe("callbackVerdict", () => {
   const q = (fields: Record<string, string>) => new URLSearchParams(fields);
   it.each([
     ["a foreign state", { code: "c", state: "other" }, /does not belong to this login/],
-    ["a foreign issuer", { code: "c", state: "s", iss: "http://evil.test" }, /came from http:\/\/evil\.test, not http:\/\/api\.test/],
+    ["a foreign issuer", { code: "c", state: "s", iss: "http://evil.test" }, /came from http:\/\/evil\.test, not https:\/\/api\.test/],
     ["a refusal", { error: "access_denied", state: "s" }, /^Login cancelled in the browser\.$/],
     ["an error with a description", { error: "server_error", error_description: "db down", state: "s" }, /Login failed: db down\./],
     ["an error without one", { error: "invalid_scope", state: "s" }, /Login failed: invalid_scope\./],
@@ -129,7 +129,7 @@ describe("login", () => {
       accessToken: expect.stringMatching(/^pwao_/),
       refreshToken: expect.stringMatching(/^pwar_/),
       expiresAt: 1_000 + 3_600_000,
-      scope: "read run write",
+      scope: "read run write device:connect",
       tokenEndpoint: `${API}/oauth/token`,
       revocationEndpoint: null,
       account: { userId: "u-login", email: null },
@@ -160,6 +160,36 @@ describe("login", () => {
     const c2 = await go(h);
     expect(h.server.st.registered).toHaveLength(1);
     expect(c2.clientId).toBe("pwac_1");
+  });
+
+  it("a new login ends the one it replaces on the same API, when its client is another", async () => {
+    const old = await go(harness({ revocation: true }));
+    const h = harness({ revocation: true, previous: { ...old, clientId: "pwac_old" } });
+    await go(h);
+    expect(h.server.st.revoked).toEqual([{ token: old.refreshToken, token_type_hint: "refresh_token", client_id: "pwac_old" }]);
+    // The new login is still good.
+    expect(h.server.st.access.size).toBe(1);
+  });
+
+  it("ends no earlier login of the same client, of another API, or of a server without revocation; a failed revoke is ignored", async () => {
+    const old = await go(harness({ revocation: true }));
+    const same = harness({ revocation: true, previous: old });
+    same.server.st.clients.set(old.clientId, ["http://127.0.0.1/callback"]);
+    await go(same);
+    expect(same.server.st.revoked).toEqual([]);
+    const other = harness({ revocation: true, previous: { ...old, clientId: "pwac_old", apiUrl: "http://other.test" } });
+    await go(other);
+    expect(other.server.st.revoked).toEqual([]);
+    const none = harness({ previous: { ...old, clientId: "pwac_old", revocationEndpoint: null } });
+    await go(none);
+    expect(none.server.st.revoked).toEqual([]);
+    const failing = harness({ revocation: true, previous: { ...old, clientId: "pwac_old" } });
+    const route = failing.fetchFn.getMockImplementation()!;
+    failing.fetchFn.mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/oauth/revoke")) throw new Error("offline");
+      return route(input, init);
+    });
+    expect((await go(failing)).clientId).toBe("pwac_1");
   });
 
   it("never reuses a client registered with another API", async () => {

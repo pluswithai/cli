@@ -214,18 +214,40 @@ describe("hunt-view — pieces", () => {
     const banner = ["AAA", "BBB", "CCC"];
     // With the banner: the wordmark, one dim line (project · site · session) and the watch link. No counts: the
     // header is printed once and scrolls away.
-    expect(headerLines(p, "shop", snap({ site: "https://staging.acme.dev/", watchUrl: "https://pluswithai.com/watch/t" }), banner)).toEqual([
+    expect(headerLines(p, "shop", snap({ site: "https://staging.acme.example/", watchUrl: "https://pluswithai.com/watch/t" }), banner)).toEqual([
       "  AAA",
       "  BBB",
       "  CCC",
       "",
-      "  bug hunt  shop · staging.acme.dev · s1",
+      "  bug hunt  shop · staging.acme.example · s1",
       "  watch  https://pluswithai.com/watch/t",
       "",
     ]);
     expect(headerLines(p, "shop", snap(), banner)).toHaveLength(6);
     // Too narrow for the wordmark: the name as text, the details cut to the width.
     expect(headerLines(p, "shop", snap({ site: "https://a-very-long-staging-host.example.com" }), banner, 40)).toEqual(["  Pluswithai", "  bug hunt  shop · a-very-long-staging-…", ""]);
+  });
+
+  it("shows the watch link only when it is a web link", () => {
+    const banner = ["AAA"];
+    for (const watchUrl of ["javascript:alert(1)", "http://example.com/w", "file:///etc/passwd", "not a url"]) {
+      expect(headerLines(p, "shop", snap({ watchUrl })).join("\n")).not.toContain("watch");
+      expect(headerLines(p, "shop", snap({ watchUrl }), banner).join("\n")).not.toContain("watch");
+    }
+    expect(headerLines(p, "shop", snap({ watchUrl: "http://localhost:3000/w" })).join("\n")).toContain("watch    http://localhost:3000/w");
+  });
+
+  it("keeps the fields of a row on one row", () => {
+    const at = (e: Partial<HuntEvent>, n?: number) => eventLine(p, ev(e), 1000, 80, n);
+    expect(at({ type: "area-started", agent: "agent1", area: "Check\nout" })).toBe("  01:00  started  Check out");
+    expect(at({ type: "area-finished", agent: "agent1", area: "Check\tout", bugs: 1 })).toBe("  01:00  finished Check out: 1 bug");
+    expect(at({ type: "bug", severity: "medium", title: "Two\nlines" }, 3)).toBe("  01:00  ▌ #3 new bug (med): Two lines");
+    expect(bugLine(p, bug({ title: "Two\ncoupons", videoUrl: null }), 1, 80, true)).toBe("  ▌ #1   HIGH  Two coupons");
+    expect(bugDetail(p, bug({ title: "Two\ncoupons", videoUrl: null }))[0]).toBe("HIGH  Two coupons");
+    const team = [{ agent: "agent1", area: "Cart\nnext", status: "hunting" as const, bugs: 0 }];
+    expect(teamBlock(p, snap({ team }), 0)[1]).toBe("  ● Cart next                       hunting   0 bugs");
+    expect(headerLines(p, "shop", snap({ site: "https://a.example\n/b" }))[2]).toBe("  site     https://a.example /b");
+    expect(headerLines(p, "sh\nop", snap(), ["AAA"])[2]).toBe("  bug hunt  sh op · shop.example · s1");
   });
 
   it("counts the rows a line takes, escapes left out", () => {
@@ -388,6 +410,8 @@ describe("hunt-view — live terminal with the banner", () => {
     // No background: the bar and "NEW #1" in the severity's colour, the title plain.
     expect(h.out()).not.toContain("48;5;");
     expect(h.out()).toContain("  Two coupons charge the full price\n");
+    h.v.update(snap({ bugs: [bug(), bug({ id: "b2", title: "Two\nlines" })] }), [ev({ seq: 3, type: "bug", bugId: "b2", severity: "high" })]);
+    expect(strip(h.out())).toContain("  ▌ NEW  #3  Two lines\n");
     h.clear();
     h.setNow(HIGHLIGHT_MS - 1);
     h.v.tick();

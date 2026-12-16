@@ -11,9 +11,33 @@
  */
 import { colorCode, type ColorDepth } from "./wordmark.js";
 import type { Severity } from "./client.js";
-import type { Env } from "./config.js";
+import { loopbackHost, type Env } from "./config.js";
 
 export const ESC = "\u001b[";
+
+/**
+ * Text from the server or a device, safe to print: no control characters (escape sequences that could move the
+ * cursor, rewrite the screen, set the window title or a hyperlink) and no bidirectional overrides. Tabs and new
+ * lines stay.
+ */
+export const plain = (text: string): string =>
+  // eslint-disable-next-line no-control-regex
+  text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
+
+/** Text safe to print on one row: plain(), with tabs and new lines as spaces. */
+export const oneLine = (text: string): string => plain(text).replace(/[\t\n]/g, " ");
+
+/** A link from the server, only when it is https (or http on this computer): anything else is not shown as a link. */
+export function webLink(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol === "https:" || (u.protocol === "http:" && loopbackHost(u.hostname))) return plain(u.toString());
+  } catch {
+    // not a URL
+  }
+  return null;
+}
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export type Paint = (text: string) => string;

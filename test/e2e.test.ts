@@ -101,7 +101,7 @@ function mcpSession(lines: string[]) {
       (error, stdout, stderr) => resolve({ code: error ? Number(error.code) : 0, stdout, stderr }),
     );
     // One message per line, sequentially, then EOF — like a client that hangs up.
-    (async () => {
+    void (async () => {
       for (const line of lines) {
         child.stdin!.write(`${line}\n`);
         await new Promise((r) => setTimeout(r, 150));
@@ -137,7 +137,7 @@ describe("dist/bin.js end to end", () => {
     const dir = mkdtempSync(join(tmpdir(), "pluswithai-e2e-"));
     const junit = join(dir, "junit.xml");
     const summary = join(dir, "summary.md");
-    const r = await cli(["run", "--project", "shop", "--interval", "0.05", "--junit", junit], {
+    const r = await cli(["run", "--project", "shop", "--interval", "1", "--junit", junit], {
       GITHUB_ACTIONS: "true",
       GITHUB_STEP_SUMMARY: summary,
     });

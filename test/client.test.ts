@@ -34,8 +34,8 @@ describe("Client requests", () => {
   });
 
   it("me", async () => {
-    const { c } = client(() => json({ userId: "u1", email: "a@b.c", isAdmin: false }));
-    expect(await c.me()).toEqual({ userId: "u1", email: "a@b.c", isAdmin: false });
+    const { c } = client(() => json({ userId: "u1", email: "a@b.c" }));
+    expect(await c.me()).toEqual({ userId: "u1", email: "a@b.c" });
   });
 
   it("projects", async () => {
@@ -120,6 +120,23 @@ describe("Client errors", () => {
     });
   });
 
+  it("the retry after a renewed login gets a full timeout of its own", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const signals: Array<AbortSignal | null | undefined> = [];
+    let n = 0;
+    const fetchFn = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return ++n === 1 ? json({ error: "expired" }, 401) : json({ userId: "u1", email: null });
+    });
+    const auth = { token: async () => `t${n}`, renew: vi.fn(async () => true) };
+    const c = new Client({ apiUrl: "https://api.example", auth, fetch: fetchFn as unknown as typeof fetch });
+    expect(await c.me()).toEqual({ userId: "u1", email: null });
+    expect(auth.renew).toHaveBeenCalledTimes(1);
+    expect(timeout.mock.calls).toEqual([[30_000], [30_000]]);
+    expect(signals[0]).not.toBe(signals[1]);
+    timeout.mockRestore();
+  });
+
   it("names a timeout as such", async () => {
     const { c } = client(() => { throw Object.assign(new Error("aborted"), { name: "TimeoutError" }); });
     expect(await c.me().catch((e: unknown) => e)).toMatchObject({ message: "Could not reach api.example: timed out" });
@@ -150,9 +167,9 @@ describe("Client hunt routes", () => {
       if (init.method === "GET") return json({ sessionId: "s/1", status: "running" });
       return json({ sessionId: "s/1", status: "running" }, 201);
     });
-    await c.createProject("gitea-issues-1", "https://g.example");
+    await c.createProject("new-shop", "https://g.example");
     expect(calls[0]!.url).toBe("https://api.example/projects");
-    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ name: "gitea-issues-1", url: "https://g.example" });
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ name: "new-shop", url: "https://g.example" });
     await c.startHunt("a b", { url: "https://g.example", pool: "wait", agents: 3 });
     expect(calls[1]!.url).toBe("https://api.example/projects/a%20b/agent/hunt");
     expect(calls[1]!.init.method).toBe("POST");
@@ -162,5 +179,30 @@ describe("Client hunt routes", () => {
     expect(await c.stopHunt("a b", "s/1")).toEqual({ sessionId: "s/1", status: "stopped" });
     expect(calls[3]!.url).toBe("https://api.example/projects/a%20b/agent/hunt/s%2F1/stop");
     expect(calls[3]!.init.method).toBe("POST");
+  });
+});
+
+describe("text the server sends", () => {
+  it("reaches the terminal without control characters; an export keeps every byte", async () => {
+    const { c } = client((url) =>
+      url.endsWith("/export")
+        ? json({ headOid: "h", files: [{ path: "a\u001b.ts", base64: "x", size: 1 }] })
+        : json({ projects: [{ name: "shop\u001b]0;pwned\u0007", url: "https://shop.example", createdAt: "2026-01-01" }] }),
+    );
+    expect((await c.projects())[0]!.name).toBe("shop]0;pwned");
+    expect((await c.exportFiles("shop")).files[0]!.path).toBe("a\u001b.ts");
+  });
+
+  it("an error message loses its control characters too", async () => {
+    const { c } = client(() => json({ error: "no\u001b[2J way" }, 400));
+    await expect(c.projects()).rejects.toThrow("400 no[2J way");
+  });
+});
+
+describe("redirects", () => {
+  it("are refused: the bearer never follows one to another address", async () => {
+    const { c, calls } = client(() => json({ userId: "u1", email: null }));
+    await c.me();
+    expect(calls[0]!.init.redirect).toBe("error");
   });
 });

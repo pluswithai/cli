@@ -58,6 +58,20 @@ describe("resolveConfig", () => {
   it("rejects a bad --app-url", () => {
     expect(() => resolveConfig({ appUrl: "nope" }, { PLUSWITHAI_API_KEY: KEY })).toThrow(/--app-url/);
   });
+
+  it.each([["https://user@api.example"], ["https://user:pw@api.example"], ["https://:pw@api.example"], ["https://api.example/?x=1"], ["https://api.example/#top"]])(
+    "rejects an address with a user, password, query or fragment: %s",
+    (apiUrl) => {
+      expect(() => resolveConfig({ apiUrl }, { PLUSWITHAI_API_KEY: KEY })).toThrow(
+        "--api-url must be a plain address, without a user, password, query or #fragment.",
+      );
+      expect(() => resolveConfig({ appUrl: apiUrl }, { PLUSWITHAI_API_KEY: KEY })).toThrow(/--app-url must be a plain address/);
+    },
+  );
+
+  it("keeps the origin and path, without trailing slashes", () => {
+    expect(resolveConfig({ apiUrl: "https://API.Example:443/base//" }, { PLUSWITHAI_API_KEY: KEY }).apiUrl).toBe("https://api.example/base");
+  });
 });
 
 describe("redact", () => {
@@ -99,8 +113,11 @@ describe("resolveConfig — the stored login", () => {
   });
 
   it("the login's API: flag, environment, default; hasApiKey ignores blanks", () => {
-    expect(resolveApiUrl({ apiUrl: "http://a/" }, { PLUSWITHAI_API_URL: "http://b" })).toBe("http://a");
-    expect(resolveApiUrl({}, { PLUSWITHAI_API_URL: "http://b" })).toBe("http://b");
+    expect(resolveApiUrl({ apiUrl: "https://a/" }, { PLUSWITHAI_API_URL: "https://b" })).toBe("https://a");
+    expect(resolveApiUrl({}, { PLUSWITHAI_API_URL: "https://b" })).toBe("https://b");
+    expect(resolveApiUrl({}, { PLUSWITHAI_API_URL: "http://127.0.0.1:8787" })).toBe("http://127.0.0.1:8787");
+    expect(resolveApiUrl({}, { PLUSWITHAI_API_URL: "http://[::1]:8787" })).toBe("http://[::1]:8787");
+    expect(() => resolveApiUrl({}, { PLUSWITHAI_API_URL: "http://b" })).toThrow("must be https (http only for localhost)");
     expect(resolveApiUrl({}, { PLUSWITHAI_API_URL: "" })).toBe(DEFAULT_API_URL);
     expect(() => resolveApiUrl({ apiUrl: "nope" }, {})).toThrow(ConfigError);
     expect(hasApiKey({ PLUSWITHAI_API_KEY: "  " })).toBe(false);

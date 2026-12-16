@@ -1,11 +1,11 @@
 /**
- * argv → command (SPEC.md §2). Pure: no environment, no I/O. Built on
- * node:util parseArgs so the CLI keeps zero runtime dependencies.
+ * argv → command. Pure: no environment, no I/O. Built on
+ * node:util parseArgs, with no dependency.
  */
 import { parseArgs, type ParseArgsConfig } from "node:util";
 
-export type CommandName = "run" | "hunt" | "local" | "pull" | "projects" | "tests" | "runs" | "login" | "logout" | "whoami" | "mcp";
-const COMMANDS: readonly CommandName[] = ["run", "hunt", "local", "pull", "projects", "tests", "runs", "login", "logout", "whoami", "mcp"];
+export type CommandName = "run" | "hunt" | "local" | "pull" | "projects" | "tests" | "runs" | "login" | "logout" | "whoami" | "mcp" | "doctor" | "device";
+const COMMANDS: readonly CommandName[] = ["run", "hunt", "local", "pull", "projects", "tests", "runs", "login", "logout", "whoami", "mcp", "doctor", "device"];
 
 export interface GlobalFlags {
   apiUrl?: string;
@@ -63,7 +63,30 @@ export type Command =
   | { kind: "login"; global: GlobalFlags; browser: boolean }
   | { kind: "logout" }
   | { kind: "whoami"; global: GlobalFlags; json: boolean }
-  | { kind: "mcp"; global: GlobalFlags };
+  | { kind: "mcp"; global: GlobalFlags }
+  | { kind: "doctor"; global: GlobalFlags; json: boolean }
+  | {
+      kind: "device";
+      global: GlobalFlags;
+      /** null = bare "pluswithai device" (help). */
+      action: "connect" | null;
+      /** Device ids to share (--device, repeatable). */
+      devices: string[];
+      /** Every offered device, no questions. */
+      all: boolean;
+      /** Offer emulators and simulators that are running now. */
+      useOpen: boolean;
+      /** Offer phones on USB. */
+      useUsb: boolean;
+      /** Install maestro-runner without asking. */
+      yes: boolean;
+      /** The name this computer shows in the app. */
+      name: string | undefined;
+      /** A team account to share with, instead of the login's own. */
+      account: string | undefined;
+      /** A different mobile host folder (not in --help). */
+      hostDir: string | undefined;
+    };
 
 export class UsageError extends Error {
   constructor(
@@ -132,6 +155,20 @@ const OPTIONS: Record<CommandName, Options> = {
   logout: { help: GLOBAL.help! },
   whoami: GLOBAL,
   mcp: { "api-url": GLOBAL["api-url"]!, help: GLOBAL.help! },
+  doctor: { json: GLOBAL.json!, help: GLOBAL.help! },
+  device: {
+    "api-url": GLOBAL["api-url"]!,
+    help: GLOBAL.help!,
+    device: { type: "string", multiple: true },
+    all: { type: "boolean" },
+    "use-open": { type: "boolean" },
+    "use-usb": { type: "boolean" },
+    yes: { type: "boolean", short: "y" },
+    name: { type: "string" },
+    account: { type: "string" },
+    // A different mobile host folder (not in --help).
+    host: { type: "string" },
+  },
 };
 
 const isCommand = (value: string | undefined): value is CommandName => COMMANDS.includes(value as CommandName);
@@ -188,7 +225,7 @@ function huntCommand(values: Record<string, unknown>, positionals: string[], glo
     throw new UsageError("Missing --url <site> (the site to hunt).", topic);
   }
   if (newProject && !PROJECT_NAME.test(project)) {
-    throw new UsageError("A new project's name takes lowercase letters, digits and single hyphens, e.g. gitea-issues-1.", topic);
+    throw new UsageError("A new project's name takes lowercase letters, digits and single hyphens, e.g. checkout-smoke-1.", topic);
   }
   let agents: number | undefined;
   if (values.agents !== undefined) {
@@ -219,6 +256,13 @@ function seconds(value: string | undefined, fallback: number, flag: string, topi
   return n;
 }
 
+/** --interval: not faster than once a second, so the API is never polled in a tight loop. */
+function interval(value: string | undefined, topic: CommandName): number {
+  const n = seconds(value, 5, "--interval", topic);
+  if (n < 1) throw new UsageError("--interval must be at least 1 second.", topic);
+  return n;
+}
+
 export function parseCommand(argv: string[]): Command {
   const [first, ...rest] = argv;
   if (first === undefined || first === "--help" || first === "-h") return { kind: "help" };
@@ -238,8 +282,8 @@ export function parseCommand(argv: string[]): Command {
   let values: Record<string, string | boolean | Array<string | boolean> | undefined>;
   let positionals: string[];
   try {
-    // Only `hunt` takes a positional: its project (pluswithai hunt <project> --url …).
-    ({ values, positionals } = parseArgs({ args: rest, options: OPTIONS[topic], strict: true, allowPositionals: topic === "hunt" }));
+    // Positionals: hunt's project (pluswithai hunt <project> --url …), device's action (pluswithai device connect).
+    ({ values, positionals } = parseArgs({ args: rest, options: OPTIONS[topic], strict: true, allowPositionals: topic === "hunt" || topic === "device" }));
   } catch (e) {
     throw new UsageError((e as Error).message, topic);
   }
@@ -271,7 +315,7 @@ export function parseCommand(argv: string[]): Command {
         environment: values.env as string | undefined,
         baseUrl: values["base-url"] as string | undefined,
         timeoutSec: seconds(values.timeout as string | undefined, 1800, "--timeout", topic),
-        intervalSec: seconds(values.interval as string | undefined, 5, "--interval", topic),
+        intervalSec: interval(values.interval as string | undefined, topic),
         junit: values.junit as string | undefined,
         json,
         summary: values["no-summary"] !== true,
@@ -309,6 +353,36 @@ export function parseCommand(argv: string[]): Command {
       return { kind: "whoami", global, json };
     case "mcp":
       return { kind: "mcp", global };
+    case "doctor":
+      return { kind: "doctor", global, json };
+    case "device": {
+      if (positionals.length > 1) throw new UsageError(`Unexpected argument "${positionals[1]}".`, topic);
+      if (positionals[0] === undefined) {
+        const extras = ["device", "all", "use-open", "use-usb", "yes", "name", "account", "host"].filter((f) => values[f] !== undefined);
+        if (extras.length) throw new UsageError(`--${extras[0]} goes with "pluswithai device connect".`, topic);
+        return { kind: "device", global, action: null, devices: [], all: false, useOpen: false, useUsb: false, yes: false, name: undefined, account: undefined, hostDir: undefined };
+      }
+      if (positionals[0] !== "connect") throw new UsageError(`Unknown "pluswithai device ${positionals[0]}". Try "pluswithai device connect".`, topic);
+      const devices = (values.device as string[] | undefined) ?? [];
+      if (devices.length && values.all === true) throw new UsageError("Use --device or --all, not both.", topic);
+      const name = values.name as string | undefined;
+      if (name !== undefined && !name.trim()) throw new UsageError("--name needs a name.", topic);
+      const account = values.account as string | undefined;
+      if (account !== undefined && !/^[A-Za-z0-9._:-]{1,200}$/.test(account)) throw new UsageError("--account takes an account id.", topic);
+      return {
+        kind: "device",
+        global,
+        action: "connect",
+        devices,
+        all: values.all === true,
+        useOpen: values["use-open"] === true,
+        useUsb: values["use-usb"] === true,
+        yes: values.yes === true,
+        name,
+        account,
+        hostDir: values.host as string | undefined,
+      };
+    }
   }
 }
 
@@ -351,8 +425,7 @@ Options:
   --url <site>           The site to hunt (required unless --session)
   --agents <n>           How many agents (default: your plan's default size)
   --context <text>       What the agents should know about the app
-  --new-project          Create <project> first (one project per run keeps
-                         each hunt independent)
+  --new-project          Create <project> first
   --wait                 Wait for free agents when the account's pool is busy (default)
   --take-available       Start at once with the agents that are free
   --no-wait              Stop with exit code 2 when the pool is busy
@@ -380,7 +453,7 @@ Exit codes:
   local: `Usage: pluswithai local --project <name> [options]
 
 Run a project's tests on this machine: pull its files, install Playwright the
-first time, run "npx playwright test". Needs Node.js 18+.
+first time, run "npx playwright test". Needs Node.js 20.9+.
 
 Options:
   -p, --project <name>   Project (required)
@@ -475,9 +548,63 @@ Options:
 
 Show which account the CLI acts as (email and account id), and how it is
 authenticated: PLUSWITHAI_API_KEY, or the login from "pluswithai login".
-With --json, credentialsFile is where the login is saved (null with a key).
 
 ${GLOBAL_HELP}`,
+  doctor: `Usage: pluswithai doctor [--json]
+
+Check what this computer needs to share its devices with Pluswithai, and
+print the command that installs anything missing. In a terminal you can pick
+the missing tools and install them with Homebrew, winget or apt; nothing runs
+before you confirm. One platform is enough:
+
+  Android   adb and an Android emulator (Android Studio)
+  iOS       Xcode's simulators (macOS)
+  Both      maestro-runner, which drives the devices
+  Optional  scrcpy (Android videos), ffmpeg (shorter bug videos)
+
+16 GB of memory or more is recommended. Exits with 1 when neither platform
+is ready, or when maestro-runner is missing ("pluswithai device connect"
+offers to install it). "device connect" runs the same checks first.
+
+Options:
+  --json       Print the checks as JSON
+  -h, --help   Show help`,
+  device: `Usage: pluswithai device connect [options]
+
+Share this computer's Android emulators and iOS simulators with your
+Pluswithai account, so tests and bug hunts can run on them. Keep the
+terminal open while they are in use; Ctrl+C stops sharing, ends the
+sessions and recordings, and shuts down the devices it started.
+
+The CLI checks this computer (see "pluswithai doctor"), lists the devices
+and asks which to share. Emulators and simulators that are running now,
+and phones on USB, are not offered unless you ask for them. Nothing on
+this computer listens to the network: the CLI opens one outgoing
+connection to Pluswithai and every request comes back through it.
+
+Needs your login (an API key cannot share devices): at a terminal it signs
+you in first when you are not.
+
+Options:
+  --device <id>    Share this device, no questions (repeatable; ids are in the list)
+  --all            Share every offered device, no questions
+  --use-open       Also offer emulators and simulators that are running now
+  --use-usb        Also offer Android phones on USB
+  --name <name>    How this computer appears in the app (default: its name)
+  --account <id>   Share with a team you belong to (its account id) instead
+                   of your own account
+  -y, --yes        Install maestro-runner without asking, if it is missing
+  --api-url <url>  API base URL (env PLUSWITHAI_API_URL)
+  -h, --help       Show help
+
+Examples:
+  pluswithai device connect
+  pluswithai device connect --all --use-open
+  pluswithai device connect --device Pixel_8_API_35 --yes
+
+Exit codes:
+  0  stopped with Ctrl+C   1  this computer is not ready, or the connection ended
+  2  usage, or no device picked   3  refused by Pluswithai (login, access, CLI version)`,
 };
 
 export function helpText(topic?: CommandName): string {
@@ -498,9 +625,12 @@ Commands:
   logout     Delete the saved login
   whoami     Show the account and how the CLI is authenticated
   mcp        Serve Pluswithai's MCP tools over stdio (for AI agents)
+  doctor     Check what this computer needs to share its devices
+  device     Share this computer's emulators and simulators (device connect)
 
 Authentication:
-  On your machine: pluswithai login (opens the browser).
+  On your machine: pluswithai login (opens the browser). Any command run at
+  a terminal signs you in first when you are not, or when the login expired.
   In CI and scripts: set PLUSWITHAI_API_KEY to a key from the app's API keys
   page. When set, the key always wins over a login.
 

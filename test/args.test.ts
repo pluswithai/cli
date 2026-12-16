@@ -85,8 +85,13 @@ describe("parseCommand — run", () => {
     [["--timeout", "0"], "--timeout must be a positive number of seconds."],
     [["--timeout", "abc"], "--timeout must be a positive number of seconds."],
     [["--interval=-1"], "--interval must be a positive number of seconds."],
+    [["--interval", "0.5"], "--interval must be at least 1 second."],
   ])("validates numbers %j", (extra, message) => {
     expect(() => parseCommand(["run", "--project", "shop", ...extra])).toThrow(new UsageError(message, "run"));
+  });
+
+  it("takes an --interval of 1 second", () => {
+    expect(parseCommand(["run", "--project", "shop", "--interval", "1"])).toMatchObject({ intervalSec: 1 });
   });
 
   it("a dash-led value without = is still a usage error (parseArgs calls it ambiguous)", () => {
@@ -217,8 +222,8 @@ describe("parseCommand — hunt", () => {
   });
 
   it("reads every flag", () => {
-    expect(parseCommand(["hunt", "gitea-1", "--url", "http://x.test", "--agents", "15", "--context", "admin/admin", "--new-project", "--take-available", "--detach", "--json", "--api-url", "https://api.x"])).toEqual({
-      ...base, global: { apiUrl: "https://api.x" }, project: "gitea-1", url: "http://x.test", agents: 15, context: "admin/admin", newProject: true, pool: "available", follow: false, json: true,
+    expect(parseCommand(["hunt", "shop-2", "--url", "http://x.test", "--agents", "15", "--context", "user/pass", "--new-project", "--take-available", "--detach", "--json", "--api-url", "https://api.x"])).toEqual({
+      ...base, global: { apiUrl: "https://api.x" }, project: "shop-2", url: "http://x.test", agents: 15, context: "user/pass", newProject: true, pool: "available", follow: false, json: true,
     });
     expect(parseCommand(["hunt", "shop", "--url", U, "--no-wait"])).toMatchObject({ pool: "none" });
     expect(parseCommand(["hunt", "shop", "--url", U, "--wait", "--follow"])).toMatchObject({ pool: "wait", follow: true });
@@ -267,5 +272,48 @@ describe("parseCommand — hunt", () => {
   it("documents hunt", () => {
     expect(helpText()).toContain("hunt");
     for (const flag of ["--url", "--agents", "--wait", "--no-wait", "--take-available", "--wait-timeout", "--detach", "--session", "--stop", "--bug"]) expect(helpText("hunt")).toContain(flag);
+  });
+});
+
+describe("doctor and device commands", () => {
+  const connect = { kind: "device", global: {}, action: "connect", devices: [], all: false, useOpen: false, useUsb: false, yes: false, name: undefined, account: undefined, hostDir: undefined };
+
+  it("parses doctor, with --json", () => {
+    expect(parseCommand(["doctor"])).toEqual({ kind: "doctor", global: {}, json: false });
+    expect(parseCommand(["doctor", "--json"])).toEqual({ kind: "doctor", global: {}, json: true });
+  });
+
+  it("parses device connect with the pick flags", () => {
+    expect(parseCommand(["device", "connect", "--all"])).toEqual({ ...connect, all: true });
+    expect(parseCommand(["device", "connect", "--device", "a", "--device", "b", "--use-open", "--use-usb", "-y", "--name", "Lab Mac", "--account", "u-team", "--host", "/h", "--api-url", "http://localhost:8080"])).toEqual({
+      ...connect,
+      global: { apiUrl: "http://localhost:8080" },
+      devices: ["a", "b"],
+      useOpen: true,
+      useUsb: true,
+      yes: true,
+      name: "Lab Mac",
+      account: "u-team",
+      hostDir: "/h",
+    });
+    expect(parseCommand(["device"])).toEqual({ ...connect, action: null });
+  });
+
+  it("refuses what device connect does not take", () => {
+    expect(() => parseCommand(["device", "nope"])).toThrow(/Try "pluswithai device connect"/);
+    expect(() => parseCommand(["device", "connect", "extra"])).toThrow(/Unexpected argument "extra"/);
+    expect(() => parseCommand(["device", "--all"])).toThrow(/--all goes with/);
+    expect(() => parseCommand(["device", "connect", "--all", "--device", "a"])).toThrow(/not both/);
+    expect(() => parseCommand(["device", "connect", "--name", " "])).toThrow(/--name needs a name/);
+    expect(() => parseCommand(["device", "connect", "--account", "a b"])).toThrow(/account id/);
+    expect(() => parseCommand(["device", "connect", "--json"])).toThrow(UsageError);
+    expect(() => parseCommand(["doctor", "extra"])).toThrow(UsageError);
+  });
+
+  it("keeps --host out of the help", () => {
+    const help = helpText("device");
+    expect(help).not.toContain("--host");
+    expect(help).toContain("--use-usb");
+    expect(helpText("doctor")).toContain("--json");
   });
 });

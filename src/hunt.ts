@@ -161,7 +161,7 @@ async function follow(deps: HuntDeps, opts: HuntOptions, sessionId: string, inte
       since = Math.max(since, snapshot.seq);
       if (snapshot.status !== "running") {
         deps.view.finished(snapshot);
-        // Stopped (by a person, or a harness's time limit) is an end like done; only an error fails.
+        // Stopped (by a person or a time limit) is an end like done; only an error fails.
         return snapshot.status === "error" ? HUNT_EXIT.failed : HUNT_EXIT.done;
       }
     }

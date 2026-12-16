@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { connect } from "node:net";
 import { ApiError } from "../src/client.js";
 import {
   authorizeAccepted,
@@ -89,12 +90,49 @@ describe("discovery and registration", () => {
   });
 
   it.each([
-    ["no endpoints", { code_challenge_methods_supported: ["S256"] }],
-    ["no token endpoint", { authorization_endpoint: "x", code_challenge_methods_supported: ["S256"] }],
+    ["an http token endpoint", { ...META, token_endpoint: "http://api.test/oauth/token" }],
+    ["a revocation endpoint that is not a URL", { ...META, revocation_endpoint: "not a url" }],
+    ["a registration endpoint that is not text", { ...META, registration_endpoint: 42 }],
+    ["a javascript authorization endpoint", { ...META, authorization_endpoint: "javascript:alert(1)" }],
+  ])("refuses login addresses that are not https: %s", async (_l, body) => {
+    await expect(discover(fetchOf(() => json({ ...body, code_challenge_methods_supported: ["S256"] })), API)).rejects.toThrow(/gave login addresses that are not https/);
+  });
+
+  it("takes http login addresses on this computer, and no revocation endpoint", async () => {
+    const local = { issuer: "http://127.0.0.1:8787", authorization_endpoint: "http://localhost:8787/a", token_endpoint: "http://127.0.0.1:8787/t", revocation_endpoint: null };
+    expect((await discover(fetchOf(() => json({ ...local, code_challenge_methods_supported: ["S256"] })), "http://127.0.0.1:8787")).token_endpoint).toBe("http://127.0.0.1:8787/t");
+  });
+
+  it.each([
+    ["no endpoints", { issuer: API, code_challenge_methods_supported: ["S256"] }],
+    ["no token endpoint", { issuer: API, authorization_endpoint: "x", code_challenge_methods_supported: ["S256"] }],
     ["no PKCE list", { ...META }],
     ["no S256", { ...META, code_challenge_methods_supported: ["plain"] }],
   ])("refuses a server with %s", async (_l, body) => {
     await expect(discover(fetchOf(() => json(body)), API)).rejects.toThrow(/does not offer browser login with PKCE/);
+  });
+
+  it.each([
+    ["no issuer", { ...META, issuer: undefined }],
+    ["an empty issuer", { ...META, issuer: "" }],
+    ["an issuer that is not text", { ...META, issuer: 42 }],
+  ])("refuses login settings with %s", async (_l, body) => {
+    await expect(discover(fetchOf(() => json({ ...body, code_challenge_methods_supported: ["S256"] })), API)).rejects.toMatchObject({
+      name: "ApiError",
+      message: `${API} gave login settings without an issuer. Use PLUSWITHAI_API_KEY instead.`,
+    });
+  });
+
+  it("discovery follows no redirect", async () => {
+    const f = fetchOf(() => json({ ...META, code_challenge_methods_supported: ["S256"] }));
+    await discover(f, API);
+    expect((f.mock.calls[0]![1] as RequestInit).redirect).toBe("error");
+  });
+
+  it("a server's error text is printed plain, without tokens, and at most 200 characters", async () => {
+    const long = `b\u001bad\u0007 pwar_${"r".repeat(20)} ${"x".repeat(300)}`;
+    const err = (await registerClient(fetchOf(() => json({ error_description: long }, 400)), META, []).catch((e: unknown) => e)) as ApiError;
+    expect(err.message).toBe(`400 Registering the CLI failed: bad pwar_… ${"x".repeat(200 - "bad pwar_… ".length)}`);
   });
 
   it("a server without OAuth (404) says to use a key", async () => {
@@ -125,7 +163,7 @@ describe("discovery and registration", () => {
       code_challenge: "ch",
       code_challenge_method: "S256",
       state: "st",
-      scope: "read run write",
+      scope: "read run write device:connect",
     });
   });
 
@@ -174,7 +212,7 @@ describe("tokens", () => {
       access_token: "a",
       refresh_token: "r",
       expires_in: 3600,
-      scope: "read run write",
+      scope: "read run write device:connect",
     });
     const init = f.mock.calls[0]![1] as RequestInit;
     expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/x-www-form-urlencoded");
@@ -234,6 +272,9 @@ describe("credentials file", () => {
     expect(credentialsPath({}, "win32", "/home/a")).toBe("/home/a/AppData/Roaming/pluswithai/credentials.json");
     expect(credentialsPath({}, "darwin", "/Users/a")).toBe("/Users/a/.config/pluswithai/credentials.json");
     expect(credentialsPath({ XDG_CONFIG_HOME: "" }, "linux", "/home/a")).toBe("/home/a/.config/pluswithai/credentials.json");
+    // Only an absolute XDG_CONFIG_HOME counts: a relative one would follow the current folder.
+    expect(credentialsPath({ XDG_CONFIG_HOME: "cfg" }, "linux", "/home/a")).toBe("/home/a/.config/pluswithai/credentials.json");
+    expect(credentialsPath({ XDG_CONFIG_HOME: "cfg", APPDATA: "/w" }, "win32", "/home/a")).toBe("/w/pluswithai/credentials.json");
   });
 
   it("parses only a complete login of this version", () => {
@@ -283,7 +324,7 @@ describe("LoginSession — refresh", () => {
   it("refreshes shortly before expiry, saves the rotated tokens, and refreshes once for concurrent callers", async () => {
     const h = session(creds({ expiresAt: REFRESH_SKEW_MS }));
     // A refresh token the fake server knows.
-    const issued = (await (await h.server.route("POST", "/oauth/register", { body: JSON.stringify({ redirect_uris: [] }) }))!.json()) as { client_id: string };
+    const issued = (await (h.server.route("POST", "/oauth/register", { body: JSON.stringify({ redirect_uris: [] }) }))!.json()) as { client_id: string };
     expect(issued.client_id).toBe("pwac_1");
     h.server.st.refresh.set(creds().refreshToken, { clientId: "pwac_1", rotated: false });
     const [a, b] = await Promise.all([h.s.token(), h.s.token()]);
@@ -344,6 +385,17 @@ describe("loopback listener", () => {
     await expect(fetch(server.redirectUri)).rejects.toThrow();
   });
 
+  it("a visit that is not the login's answer gets a page, and the wait goes on", async () => {
+    const server = await startCallbackServer();
+    const waiting = server.wait(10_000, (q) => (q.get("state") === "mine" ? { ok: true, message: "done" } : { ok: false, message: "not this login", settle: false }));
+    const stray = await fetch(`${server.redirectUri}?code=x&state=other`);
+    expect(stray.status).toBe(400);
+    expect(await stray.text()).toContain("not this login");
+    expect((await fetch(`${server.redirectUri}?code=k&state=mine`)).status).toBe(200);
+    expect(Object.fromEntries((await waiting)!)).toEqual({ code: "k", state: "mine" });
+    await server.close();
+  });
+
   it("a reply with a redirect sends the browser on (302) instead of a page", async () => {
     const server = await startCallbackServer();
     const waiting = server.wait(10_000, () => ({ ok: false, message: "on the waitlist", redirect: "http://app.test/waitlist?email=a%40b.c" }));
@@ -367,12 +419,38 @@ describe("loopback listener", () => {
     await idle.close();
   });
 
-  it("opens the browser with $BROWSER, open, start or xdg-open", () => {
-    const url = "http://a/x?b=1&c=2";
-    expect(browserCommand("linux", url, { BROWSER: "firefox" })).toEqual({ command: "firefox", args: [url], verbatim: false });
-    expect(browserCommand("darwin", url, {})).toEqual({ command: "open", args: [url], verbatim: false });
-    expect(browserCommand("win32", url, {})).toEqual({ command: "cmd", args: ["/c", "start", '""', "http://a/x?b=1^&c=2"], verbatim: true });
-    expect(browserCommand("linux", url, {})).toEqual({ command: "xdg-open", args: [url], verbatim: false });
+  it("opens the browser with $BROWSER, open, the Windows URL handler or xdg-open", () => {
+    const url = 'http://a/x?b=1&c=2|(d)<e>^%41!"';
+    expect(browserCommand("linux", url, { BROWSER: "firefox" })).toEqual({ command: "firefox", args: [url] });
+    expect(browserCommand("darwin", url, {})).toEqual({ command: "open", args: [url] });
+    // An absolute program, no shell, the URL untouched.
+    expect(browserCommand("win32", url, {})).toEqual({ command: "C:\\Windows\\System32\\rundll32.exe", args: ["url.dll,FileProtocolHandler", url] });
+    expect(browserCommand("win32", url, { SystemRoot: "D:\\Win" }).command).toBe("D:\\Win\\System32\\rundll32.exe");
+    expect(browserCommand("win32", url, { SystemRoot: "Win" }).command).toBe("C:\\Windows\\System32\\rundll32.exe");
+    expect(browserCommand("linux", url, {})).toEqual({ command: "xdg-open", args: [url] });
+  });
+
+  it("turns away a request it cannot read, or one its reply fails on, with a 400; the wait goes on", async () => {
+    const server = await startCallbackServer();
+    let calls = 0;
+    const waiting = server.wait(10_000, (q) => {
+      calls++;
+      if (q.get("boom")) throw new Error("boom");
+      return { ok: true, message: "done" };
+    });
+    const { port } = new URL(server.redirectUri);
+    const status = await new Promise<string>((resolve) => {
+      const c = connect(Number(port), "127.0.0.1", () => c.write("GET http://[x/callback HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+      let got = "";
+      c.on("data", (d) => (got += String(d)));
+      c.on("close", () => resolve(got.split("\r\n")[0]!));
+    });
+    expect(status).toBe("HTTP/1.1 400 Bad Request");
+    expect((await fetch(`${server.redirectUri}?boom=1`)).status).toBe(400);
+    expect((await fetch(`${server.redirectUri}?code=k`)).status).toBe(200);
+    expect((await waiting)!.get("code")).toBe("k");
+    expect(calls).toBe(2);
+    await server.close();
   });
 
   it("resolves true once the opener starts (detached, unref'd), false when it cannot", async () => {
@@ -387,7 +465,7 @@ describe("loopback listener", () => {
       return child("spawn");
     }) as never);
     expect(ok).toBe(true);
-    expect(spawned[0]).toEqual(["open", ["http://a"], { stdio: "ignore", detached: true, windowsVerbatimArguments: false }]);
+    expect(spawned[0]).toEqual(["open", ["http://a"], { stdio: "ignore", detached: true }]);
     expect(await openBrowser("http://a", "linux", {}, (() => child("error")) as never)).toBe(false);
   });
 });

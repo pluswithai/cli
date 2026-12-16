@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type HuntEvent, type HuntSnapshot, type HuntStart } from "../src/client.js";
 import { executeHunt, HUNT_EXIT, MAX_POLL_FAILURES, MAX_START_RETRIES, type HuntClient, type HuntOptions, type HuntView } from "../src/hunt.js";
-import { START, bug, ev, snap } from "./hunt-fixtures.js";
+import { START, ev, snap } from "./hunt-fixtures.js";
 
 /** A view that records every call. */
 function recorder() {

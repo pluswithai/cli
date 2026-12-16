@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { colorDepthOf, to256, WORDMARK_WIDTH, wordmarkLines } from "../src/wordmark.js";
+import { colorDepthOf, to256, WORDMARK_SMALL_WIDTH, WORDMARK_WIDTH, wordmarkLines, wordmarkSmallLines } from "../src/wordmark.js";
 
 const strip = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, "");
 
@@ -30,5 +30,16 @@ describe("wordmark", () => {
     expect(lines[0]!.startsWith("\u001b[38;2;20;230;144m█\u001b[0m")).toBe(true);
     expect(lines[2]!.endsWith("\u001b[38;2;10;172;171m▀\u001b[0m")).toBe(true);
     expect(wordmarkLines("256")[0]!.startsWith("\u001b[38;5;42m█")).toBe(true);
+  });
+
+  it("writes it small too: 2 lines, 37 columns, the same gradient end to end", () => {
+    const lines = wordmarkSmallLines("truecolor");
+    expect(lines.map(strip)).toEqual([
+      "█▀▄ █   █ █ ▄▀▀ █ ▄ █ █ ▀█▀ █▄█ ▄▀▄ █",
+      "█▀  █▄▄ █▄█ ▄█▀ ▀▄▀▄▀ █  █  █ █ █▀█ █",
+    ]);
+    expect(WORDMARK_SMALL_WIDTH).toBe(37);
+    expect(lines[0]!.startsWith("\u001b[38;2;20;230;144m█\u001b[0m")).toBe(true);
+    expect(lines[1]!.endsWith("\u001b[38;2;10;172;171m█\u001b[0m")).toBe(true);
   });
 });

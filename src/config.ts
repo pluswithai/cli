@@ -1,7 +1,7 @@
 /**
- * Flags + environment (+ the stored login) → the settings every command needs
- * (SPEC.md §2, §4). An API key only ever comes from the environment, and when
- * it is set it always wins over a login, so CI behaves the same everywhere.
+ * Flags + environment (+ the stored login) → the settings every command
+ * needs. An API key only ever comes from the environment, and when it is set
+ * it always wins over a login, so CI behaves the same everywhere.
  */
 import type { GlobalFlags } from "./args.js";
 import type { Credentials } from "./credentials.js";
@@ -27,6 +27,10 @@ export class ConfigError extends Error {
 
 export type Env = Record<string, string | undefined>;
 
+/** localhost, 127.x.x.x or ::1: this computer. */
+export const loopbackHost = (hostname: string): boolean =>
+  hostname === "localhost" || /^127(\.\d{1,3}){3}$/.test(hostname) || hostname === "[::1]" || hostname === "::1";
+
 function httpUrl(value: string, flag: string): string {
   let url: URL;
   try {
@@ -35,7 +39,11 @@ function httpUrl(value: string, flag: string): string {
     throw new ConfigError(`${flag} must be an http(s) URL.`);
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new ConfigError(`${flag} must be an http(s) URL.`);
-  return value.replace(/\/+$/, "");
+  // The token travels with every request: in clear text only to this computer.
+  if (url.protocol === "http:" && !loopbackHost(url.hostname)) throw new ConfigError(`${flag} must be https (http only for localhost).`);
+  // Only an address: a user name or password would travel with every request, a query or fragment would break the paths.
+  if (url.username || url.password || url.search || url.hash) throw new ConfigError(`${flag} must be a plain address, without a user, password, query or #fragment.`);
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
 }
 
 /** The API URL asked for by flag or environment, or undefined when neither names one. */
