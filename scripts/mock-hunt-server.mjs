@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
  * A local stand-in for the Pluswithai API's bug-hunt routes, to try the CLI without a real
- * account, credits or containers. Not part of the npm package (`files` is dist).
+ * account or credits. Not part of the npm package.
  *
  *   node scripts/mock-hunt-server.mjs                       # http://127.0.0.1:8789
  *   PLUSWITHAI_API_URL=http://127.0.0.1:8789 PLUSWITHAI_API_KEY=pwai_mockmockmockmockmockmock \
- *     node dist/bin.js hunt demo-shop --new-project --url https://staging.acme.dev --agents 6
+ *     node dist/bin.js hunt demo-shop --new-project --url https://staging.example.com --agents 6
  *
  * Env: PORT (8789), HUNT_SECONDS (75: how long a simulated hunt lasts), POOL (15: the account's agents),
  * BUSY_SECONDS (0: the whole pool is taken this long after the server starts, to try --wait / --no-wait),
@@ -109,6 +109,7 @@ function snapshot(h, since, now) {
   }
   const finished = now >= end;
   // A bug event carries its id, title and severity; the plan's area and agent stay here.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- dropped from the event on purpose
   const strip = ({ _bug, ...e }) => (e.type === "bug" ? { seq: e.seq, at: e.at, type: e.type, bugId: e.bugId, severity: e.severity, title: e.title } : e);
   return {
     sessionId: h.sessionId,

@@ -29,7 +29,7 @@ const client = (files: Array<{ path: string; text: string }>) => ({
 describe("paths", () => {
   it("keeps plain relative paths and refuses anything that could leave the folder", () => {
     expect(safeRelativePath("tests/a.spec.ts")).toBe("tests/a.spec.ts");
-    expect(safeRelativePath("/vitals.ts")).toBe("vitals.ts");
+    expect(safeRelativePath("/helpers.ts")).toBe("helpers.ts");
     for (const bad of ["", "../x", "tests/../../x", "a//b", "./a", "a\\\\b", "a\u0000b", "/"]) expect(safeRelativePath(bad)).toBeNull();
   });
 

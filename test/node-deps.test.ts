@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { nodeDeps } from "../src/node-deps.js";
+import { cmdArg, nodeDeps, spawnArgs } from "../src/node-deps.js";
 import { VERSION } from "../src/version.js";
 
 afterEach(() => {
@@ -18,7 +18,7 @@ describe("nodeDeps — the real process wiring", () => {
     expect(deps.env).toEqual({ A: "1" });
   });
 
-  it("calls the global fetch unbound (workerd and undici dislike a foreign `this`)", async () => {
+  it("calls the global fetch unbound (undici dislikes a foreign `this`)", async () => {
     const seen: unknown[] = [];
     vi.stubGlobal("fetch", function (this: unknown) {
       seen.push(this);
@@ -138,6 +138,7 @@ describe("nodeDeps — hunt wiring", () => {
       Object.defineProperty(process.stdout, "rows", { value: 50, configurable: true });
       expect(deps.terminal()).toMatchObject({ tty: true, columns: 120, rows: 50 });
       expect(typeof deps.terminal().errTty).toBe("boolean");
+      expect(deps.prompt().columns).toBeGreaterThan(0);
       Object.defineProperty(process.stdout, "isTTY", { value: undefined, configurable: true });
       Object.defineProperty(process.stdout, "columns", { value: undefined, configurable: true });
       Object.defineProperty(process.stdout, "rows", { value: undefined, configurable: true });
@@ -200,6 +201,37 @@ describe("nodeDeps — login", () => {
     }
   });
 
+  it("makes a folder that was already there private", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pwai-creds-"));
+    mkdirSync(join(dir, "pluswithai"), { mode: 0o755 });
+    await nodeDeps({ argv: [], env: {} }).writePrivate(join(dir, "pluswithai", "credentials.json"), "{}");
+    if (process.platform !== "win32") expect(statSync(join(dir, "pluswithai")).mode & 0o777).toBe(0o700);
+  });
+
+  it("on Windows leaves the folder's permissions to the system", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pwai-creds-"));
+    mkdirSync(join(dir, "pluswithai"), { mode: 0o755 });
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      await nodeDeps({ argv: [], env: {} }).writePrivate(join(dir, "pluswithai", "credentials.json"), "{}");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(readFileSync(join(dir, "pluswithai", "credentials.json"), "utf8")).toBe("{}");
+    if (process.platform !== "win32") expect(statSync(join(dir, "pluswithai")).mode & 0o777).toBe(0o755);
+  });
+
+  it("leaves no copy behind when the file cannot be replaced", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pwai-creds-"));
+    // A folder with something in it where the file should go: the rename fails.
+    const file = join(dir, "credentials.json");
+    mkdirSync(file);
+    writeFileSync(join(file, "x"), "");
+    await expect(nodeDeps({ argv: [], env: {} }).writePrivate(file, "{}")).rejects.toThrow();
+    expect(readdirSync(dir)).toEqual(["credentials.json"]);
+  });
+
   it("opens the browser with $BROWSER (here a command that does nothing), false when it cannot start", async () => {
     expect(await nodeDeps({ argv: [], env: { BROWSER: "true" } }).openBrowser("http://127.0.0.1:1/x")).toBe(true);
     expect(await nodeDeps({ argv: [], env: { BROWSER: "pwai-no-such-browser-xyz" } }).openBrowser("http://x")).toBe(false);
@@ -209,5 +241,13 @@ describe("nodeDeps — login", () => {
     const server = await nodeDeps({ argv: [], env: {} }).callbackServer();
     expect(server.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
     await server.close();
+  });
+});
+
+describe("arguments on Windows", () => {
+  it("quotes what cmd would read, and refuses what quotes cannot protect", () => {
+    expect(spawnArgs("darwin", ["a & b"])).toEqual(["a & b"]);
+    expect(spawnArgs("win32", ["test", "tests/login.spec.ts", "a & calc", "C:\\x\\y"])).toEqual(["test", "tests/login.spec.ts", '"a & calc"', "C:\\x\\y"]);
+    for (const bad of ["%PATH%", "a!b", 'a"b', "a\nb"]) expect(() => cmdArg(bad)).toThrow("cannot be passed safely");
   });
 });

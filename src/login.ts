@@ -6,6 +6,7 @@
  * the tokens 0600. Logout: revoke when the server can, delete the file.
  */
 import { apiKeyAuth, Client } from "./client.js";
+import { plain } from "./terminal.js";
 import type { CredentialStore, Credentials } from "./credentials.js";
 import {
   authorizeAccepted,
@@ -35,12 +36,16 @@ export interface CallbackReply {
   ok: boolean;
   message: string;
   redirect?: string;
+  /** False: this visit is not the login's answer (another state): the page is shown and the wait goes on. */
+  settle?: boolean;
 }
 
 export interface LoginDeps {
   fetch: typeof fetch;
   now(): number;
   log(text: string): void;
+  /** Shows `label` while the browser is waited for (a spinner); returns what ends it. Absent: the label is logged. */
+  waiting?(label: string): () => void;
   /** Opens the URL in the default browser; false when it could not. */
   openBrowser(url: string): Promise<boolean>;
   callbackServer(): Promise<CallbackServer>;
@@ -50,7 +55,7 @@ export interface LoginDeps {
   sleep?(ms: number): Promise<void>;
 }
 
-/** A login that did not finish; exitCode follows SPEC.md §3 (1 refused, 4 timed out). */
+/** A login that did not finish; exitCode: 1 refused, 4 timed out. */
 export class LoginError extends Error {
   constructor(
     message: string,
@@ -89,14 +94,14 @@ export function callbackVerdict(q: URLSearchParams, state: string, issuer: strin
   const again = 'Run "pluswithai login" again.';
   if (q.get("state") !== state) return { error: new LoginError(`The browser's answer does not belong to this login. ${again}`, 1) };
   const iss = q.get("iss");
-  if (iss !== null && iss !== issuer) return { error: new LoginError(`The answer came from ${iss}, not ${issuer}. ${again}`, 1) };
+  if (iss !== null && iss !== issuer) return { error: new LoginError(`The answer came from ${plain(iss)}, not ${plain(issuer)}. ${again}`, 1) };
   const error = q.get("error");
   const next = webPage(q.get("error_uri"));
   const reason = q.get("pwai_reason");
   const turnedAway = reason !== null && Object.hasOwn(TURNED_AWAY, reason) ? TURNED_AWAY[reason] : undefined;
   if (error === "access_denied" && turnedAway) return { error: new LoginError(turnedAway, 1), next };
   if (error === "access_denied") return { error: new LoginError("Login cancelled in the browser.", 1), next };
-  if (error !== null) return { error: new LoginError(`Login failed: ${q.get("error_description") || error}. ${again}`, 1), next };
+  if (error !== null) return { error: new LoginError(`Login failed: ${plain(q.get("error_description") || error)}. ${again}`, 1), next };
   const code = q.get("code");
   if (!code) return { error: new LoginError(`The browser came back without a code. ${again}`, 1) };
   return { code };
@@ -119,13 +124,17 @@ export async function login(deps: LoginDeps, opts: { apiUrl: string; browser: bo
     const url = urlFor(clientId);
     deps.log(`Open this page to log in:\n\n  ${url}\n`);
     if (opts.browser && !(await deps.openBrowser(url))) deps.log("Could not open a browser: open the page above yourself.");
-    deps.log(`Waiting for you to approve in the browser (up to ${Math.round(opts.timeoutMs / 60_000)} minutes)…`);
-
-    const query = await server.wait(opts.timeoutMs, (q) => {
-      const v = callbackVerdict(q, state, meta.issuer);
-      if ("code" in v) return { ok: true, message: "You are logged in to the Pluswithai CLI. You can close this tab." };
-      return { ok: false, message: `${v.error.message} You can close this tab.`, ...(v.next ? { redirect: v.next } : {}) };
-    });
+    const waitingFor = `Waiting for you to approve in the browser (up to ${Math.round(opts.timeoutMs / 60_000)} minutes)…`;
+    const stopWaiting = deps.waiting ? deps.waiting(waitingFor) : (deps.log(waitingFor), () => {});
+    const query = await server
+      .wait(opts.timeoutMs, (q) => {
+        // Any page or app on this computer can open the callback: only the answer to this login ends the wait.
+        if (q.get("state") !== state) return { ok: false, message: "This page does not belong to the login in progress. You can close this tab.", settle: false };
+        const v = callbackVerdict(q, state, meta.issuer);
+        if ("code" in v) return { ok: true, message: "You are logged in to the Pluswithai CLI. You can close this tab." };
+        return { ok: false, message: `${v.error.message} You can close this tab.`, ...(v.next ? { redirect: v.next } : {}) };
+      })
+      .finally(stopWaiting);
     if (!query) throw new LoginError('Timed out waiting for the browser. Run "pluswithai login" again.', 4);
     const verdict = callbackVerdict(query, state, meta.issuer);
     if ("error" in verdict) throw verdict.error;
@@ -145,8 +154,15 @@ export async function login(deps: LoginDeps, opts: { apiUrl: string; browser: bo
       revocationEndpoint: meta.revocation_endpoint ?? null,
       account: { userId: me.userId, email: me.email },
       savedAt: now,
+      // The same computer keeps its device id across logins to the same API.
+      ...(previous?.apiUrl === opts.apiUrl && previous.machineId ? { machineId: previous.machineId } : {}),
     };
     await deps.store.write(credentials);
+    // The login this one replaces is ended on the server too (best effort). Not when the client is the same: a
+    // server may end every token of a client at once, the new ones with it.
+    if (previous?.apiUrl === opts.apiUrl && previous.revocationEndpoint && previous.clientId !== clientId) {
+      await revokeToken(deps.fetch, previous.revocationEndpoint, previous.clientId, previous.refreshToken, "refresh_token");
+    }
     return credentials;
   } finally {
     await server.close();

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createMcpProxy, runMcpProxy } from "../src/mcp-proxy.js";
+import { createMcpProxy, MCP_REQUEST_TIMEOUT_MS, runMcpProxy } from "../src/mcp-proxy.js";
 import { ApiError, apiKeyAuth } from "../src/client.js";
 
 const KEY_HINT = "Check PLUSWITHAI_API_KEY.";
@@ -174,6 +174,91 @@ describe("createMcpProxy", () => {
     const thrown = harness(() => { throw "weird"; });
     await thrown.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }));
     expect(thrown.parsed()[0].error.message).toContain("weird");
+  });
+
+  it("a broken server-sent event is an error for that request, not a crash", async () => {
+    const h = harness(() => new Response("data: {not json\n\n", { headers: { "Content-Type": "text/event-stream" } }));
+    await h.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }));
+    expect(h.parsed()).toEqual([{ jsonrpc: "2.0", id: 4, error: { code: -32001, message: "Pluswithai: Unexpected response from api.example" } }]);
+  });
+
+  it("skips a null message from the server, and a null in a batch the client sent", async () => {
+    const h = harness(() => json([null, { jsonrpc: "2.0", id: 1, result: {} }]));
+    await h.proxy.handleLine(JSON.stringify([null, { jsonrpc: "2.0", id: 1, method: "ping" }]));
+    expect(h.parsed()).toEqual([{ jsonrpc: "2.0", id: 1, result: {} }]);
+    const failing = harness(() => new Response("x", { status: 500 }));
+    await failing.proxy.handleLine(JSON.stringify([null, { jsonrpc: "2.0", id: 2, method: "ping" }]));
+    expect(failing.parsed().map((m) => m.id)).toEqual([2]);
+  });
+
+  it("gives each relayed request a generous timeout of its own, and names a timeout as such", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const h = harness((body) => json({ jsonrpc: "2.0", id: body.id, result: {} }));
+    await h.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+    expect(timeout).toHaveBeenCalledWith(MCP_REQUEST_TIMEOUT_MS);
+    expect(MCP_REQUEST_TIMEOUT_MS).toBe(600_000);
+    expect(h.calls[0]!.init.signal).toBeInstanceOf(AbortSignal);
+    timeout.mockRestore();
+    const slow = harness(() => { throw Object.assign(new Error("aborted"), { name: "TimeoutError" }); });
+    await slow.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }));
+    expect(slow.parsed()[0].error.message).toBe("Pluswithai: Could not reach api.example: timed out");
+  });
+
+  it("reads only the start of an endless error answer, and shows at most 200 characters of its text", async () => {
+    let pulls = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(16 * 1024).fill(120));
+      },
+    });
+    const h = harness(() => new Response(endless, { status: 500, statusText: "Internal Server Error" }));
+    await h.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+    expect(h.parsed()[0].error.message).toBe("Pluswithai: 500 Internal Server Error");
+    expect(pulls).toBeLessThan(10);
+    const wordy = harness(() => json({ error_description: "y".repeat(500) }, 400));
+    await wordy.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }));
+    expect(wordy.parsed()[0].error.message).toBe(`Pluswithai: 400 ${"y".repeat(200)}`);
+    const empty = harness(() => new Response(null, { status: 502, statusText: "Bad Gateway" }));
+    await empty.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }));
+    expect(empty.parsed()[0].error.message).toBe("Pluswithai: 502 Bad Gateway");
+  });
+
+  it("an answer that breaks off is an error for that request", async () => {
+    const h = harness(() => ({ status: 200, ok: true, headers: new Headers(), text: () => Promise.reject(new Error("socket hang up")) }) as unknown as Response);
+    await h.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }));
+    expect(h.parsed()[0].error.message).toBe("Pluswithai: The answer from api.example broke off: socket hang up");
+    const odd = harness(() => ({ status: 200, ok: true, headers: new Headers(), text: () => Promise.reject("gone") }) as unknown as Response);
+    await odd.proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 6, method: "ping" }));
+    expect(odd.parsed()[0].error.message).toBe("Pluswithai: The answer from api.example broke off: gone");
+  });
+
+  it("logs what it could not relay instead of crashing", async () => {
+    const logs: string[] = [];
+    const proxy = createMcpProxy({
+      apiUrl: "https://api.example",
+      auth: apiKeyAuth(KEY),
+      unauthorizedHint: KEY_HINT,
+      fetch: (async () => json({ jsonrpc: "2.0", id: 1, result: {} })) as unknown as typeof fetch,
+      write: () => {
+        throw new Error("stdout closed");
+      },
+      log: (m) => logs.push(m),
+    });
+    await proxy.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+    expect(logs).toEqual(["Pluswithai: stdout closed"]);
+    const other = createMcpProxy({
+      apiUrl: "https://api.example",
+      auth: apiKeyAuth(KEY),
+      unauthorizedHint: KEY_HINT,
+      fetch: (async () => json({ jsonrpc: "2.0", id: 1, result: {} })) as unknown as typeof fetch,
+      write: () => {
+        throw "closed";
+      },
+      log: (m) => logs.push(m),
+    });
+    await other.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+    expect(logs[1]).toBe("Pluswithai: closed");
   });
 
   it("an unreadable 200 body is an error too", async () => {

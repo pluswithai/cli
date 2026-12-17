@@ -1,7 +1,7 @@
 /**
- * `pluswithai pull` and `pluswithai local` (SPEC.md §2.1.1): a project's tests on
+ * `pluswithai pull` and `pluswithai local`: a project's tests on
  * this machine. The API exports the files HEAD tracks, already portable (no
- * container paths, no secrets); they are written under a folder, then
+ * server paths, no secrets); they are written under a folder, then
  * Playwright runs there with npm's own tooling. All I/O comes through
  * LocalDeps, so this is tested without a disk or a process.
  */
@@ -113,7 +113,7 @@ async function step(deps: LocalDeps, label: string, command: string, args: strin
   try {
     code = await deps.spawn(command, args, { cwd, env });
   } catch (e) {
-    throw new LocalSetupError(`Could not start ${command}: ${e instanceof Error ? e.message : String(e)}. Install Node.js 18 or later (it brings npm and npx).`);
+    throw new LocalSetupError(`Could not start ${command}: ${e instanceof Error ? e.message : String(e)}. Install Node.js 20.9 or later (it brings npm and npx).`);
   }
   if (code !== 0) throw new LocalSetupError(`${command} ${args.join(" ")} exited with ${code}.`);
 }
@@ -139,7 +139,7 @@ export async function testLocally(deps: LocalDeps, client: Pick<Client, "exportF
   try {
     code = await deps.spawn("npx", playwrightArgs(opts.tests, opts.headed), { cwd: opts.dir, env });
   } catch (e) {
-    throw new LocalSetupError(`Could not start npx: ${e instanceof Error ? e.message : String(e)}. Install Node.js 18 or later.`);
+    throw new LocalSetupError(`Could not start npx: ${e instanceof Error ? e.message : String(e)}. Install Node.js 20.9 or later.`);
   }
   return code === 0 ? 0 : 1;
 }

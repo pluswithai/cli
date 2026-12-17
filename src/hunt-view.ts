@@ -10,9 +10,10 @@
  * An API key cannot open the app, so the view never links to it: videos are
  * the signed evidence links the API returns.
  */
-import { WORDMARK_WIDTH, wordmarkLines, type ColorDepth } from "./wordmark.js";
-import { ESC, fit, palette, SPINNER, type Paint, type Palette } from "./terminal.js";
-import type { HuntBug, HuntEvent, HuntSnapshot, HuntStart, HuntTeamMember, Severity } from "./client.js";
+import { wordmarkLines, type ColorDepth } from "./wordmark.js";
+import { fit, oneLine, palette, SPINNER, webLink, type Paint, type Palette } from "./terminal.js";
+import { bannerLines, boxLines, liveBlock, PAD, rowsOf } from "./style.js";
+import type { HuntBug, HuntEvent, HuntSnapshot, HuntTeamMember, Severity } from "./client.js";
 import type { HuntView } from "./hunt.js";
 
 export interface ViewOptions {
@@ -48,8 +49,7 @@ export interface ViewOptions {
 export const TEAM_ROWS = 5;
 /** How long a new bug stays highlighted above the team: about two polls. */
 export const HIGHLIGHT_MS = 5000;
-/** Every line starts this far in. */
-const PAD = "  ";
+export { rowsOf };
 
 /** mm:ss, or h:mm:ss past an hour. */
 export function clock(ms: number): string {
@@ -129,9 +129,10 @@ export function bugLine(p: Palette, bug: HuntBug, n: number, columns: number, li
   const num = `#${n}`.padEnd(4);
   // Padding, bar, number, label: 2 + 2 + 5 + 6; then 2 before the video; at least 12 characters of the title stay.
   // A URL printed as text makes the line long anyway (logs, pipes): there the title stays whole.
-  const room = links ? Math.max(12, width(columns) - 1 - 15 - (bug.videoUrl ? "▶ video".length + 2 : 0)) : Infinity;
-  const parts = [p.bold(fit(bug.title, room))];
-  if (bug.videoUrl) parts.push(links ? p.link(hyperlink(bug.videoUrl, "▶ video")) : `${p.dim("video")} ${bug.videoUrl}`);
+  const video = webLink(bug.videoUrl);
+  const room = links ? Math.max(12, width(columns) - 1 - 15 - (video ? "▶ video".length + 2 : 0)) : Infinity;
+  const parts = [p.bold(fit(oneLine(bug.title), room))];
+  if (video) parts.push(links ? p.link(hyperlink(video, "▶ video")) : `${p.dim("video")} ${video}`);
   return `${PAD}${p.sev[sev]("▌")} ${p.dim(num)} ${p.bold(p.sev[sev](LABEL[sev].padEnd(4)))}  ${parts.join("  ")}`;
 }
 
@@ -139,9 +140,10 @@ export function bugLine(p: Palette, bug: HuntBug, n: number, columns: number, li
 export function bugDetail(p: Palette, bug: HuntBug): string[] {
   const sev = severityOf(bug.severity);
   const field = (name: string, value: string) => `  ${p.dim(name.padEnd(9))}${value}`;
-  const lines = [`${p.bold(p.sev[sev](LABEL[sev]))}  ${p.bold(bug.title)}`, ""];
+  const lines = [`${p.bold(p.sev[sev](LABEL[sev]))}  ${p.bold(oneLine(bug.title))}`, ""];
   lines.push(field("id", bug.id));
-  if (bug.videoUrl) lines.push(field("video", bug.videoUrl));
+  const video = webLink(bug.videoUrl);
+  if (video) lines.push(field("video", video));
   if (bug.steps?.length) lines.push("", `  ${p.dim("steps")}`, ...bug.steps.map((step, i) => `    ${i + 1}. ${step}`));
   if (bug.expected) lines.push("", field("expected", bug.expected));
   if (bug.actual) lines.push(field("actual", bug.actual));
@@ -158,14 +160,14 @@ export function eventLine(p: Palette, ev: HuntEvent, startedAt: number, columns:
     case "hunt-started":
       return `${t} hunt started`;
     case "area-started":
-      return `${t} started  ${p.bold(fit(ev.area ?? "an area", width(columns) - 18))}`;
+      return `${t} started  ${p.bold(fit(oneLine(ev.area ?? "an area"), width(columns) - 18))}`;
     case "area-finished":
-      return `${t} finished ${p.bold(ev.area ?? "an area")}: ${plural(ev.bugs ?? 0, "bug")}`;
+      return `${t} finished ${p.bold(oneLine(ev.area ?? "an area"))}: ${plural(ev.bugs ?? 0, "bug")}`;
     case "bug": {
       const sev = severityOf(ev.severity);
       const num = n ? `${p.dim(`#${n}`)} ` : "";
       // The bug's title, not its area: several bugs of one area read alike otherwise.
-      return `${t} ${p.sev[sev]("▌")} ${num}new bug (${LABEL[sev].toLowerCase()})${ev.title ? `: ${p.bold(fit(ev.title, width(columns) - 34))}` : ""}`;
+      return `${t} ${p.sev[sev]("▌")} ${num}new bug (${LABEL[sev].toLowerCase()})${ev.title ? `: ${p.bold(fit(oneLine(ev.title), width(columns) - 34))}` : ""}`;
     }
     case "hunt-finished":
       return `${t} hunt ${ev.status}`;
@@ -209,7 +211,7 @@ export function teamBlock(p: Palette, snap: HuntSnapshot, now: number, { spinner
     const n = m.bugs;
     const paint = p[m.status === "hunting" && n > 0 ? "green" : STATUS_PAINT[m.status]];
     const mark = m.status === "hunting" ? spinner : "✗";
-    const area = fit(m.area ?? hunterName(m.agent), 30).padEnd(30);
+    const area = fit(oneLine(m.area ?? hunterName(m.agent)), 30).padEnd(30);
     const count = plural(n, "bug").padEnd(7);
     const bugText = !n ? p.dim(count) : m.severity ? p.sev[severityOf(m.severity)](count) : p.bold(count);
     const since = m.status === "hunting" ? areaSince.get(m.agent) : undefined;
@@ -250,17 +252,15 @@ export function summaryBox(p: Palette, snap: HuntSnapshot, columns: number): str
   const body: Array<{ text: string; paint?: Paint }> = [{ text: "" }, ...wrapText(head, w - 2).map((text) => ({ text, paint: p.bold }))];
   if (snap.summary?.text) body.push({ text: "" }, ...wrapText(snap.summary.text, w - 2).map((text) => ({ text })));
   if (snap.summary?.notCovered?.length) body.push({ text: "" }, ...wrapText(`Not covered: ${snap.summary.notCovered.join("; ")}`, w - 2).map((text) => ({ text, paint: p.dim })));
-  // Stopped (by a person, or a harness's time limit) is an end, not a failure.
+  // Stopped (by a person or a time limit) is an end, not a failure.
   if (snap.status === "stopped") body.push({ text: "" }, { text: "The hunt was stopped before it finished.", paint: p.dim });
   else if (snap.status !== "done") body.push({ text: "" }, { text: `The hunt ended with status "${snap.status}".`, paint: p.red });
   body.push({ text: "" });
-  const top = PAD + p.green(`╭─ Summary ${"─".repeat(w - 10)}╮`);
-  const bottom = PAD + p.green(`╰${"─".repeat(w)}╯`);
-  return [top, ...body.map(({ text, paint }) => `${PAD}${p.green("│")} ${(paint ?? ((t: string) => t))(text.padEnd(w - 2))} ${p.green("│")}`), bottom];
+  return boxLines(p, "Summary", body, w);
 }
 
-/** "acme-shop-run-15 · staging.acme.dev · s3e3a0b": the site without its scheme. */
-const detailsOf = (project: string, snap: HuntSnapshot) => [project, snap.site.replace(/^https?:\/\//, "").replace(/\/$/, ""), snap.sessionId].join(" · ");
+/** "acme-shop-run-15 · staging.acme.example · s3e3a0b": the site without its scheme. */
+const detailsOf = (project: string, snap: HuntSnapshot) => oneLine([project, snap.site.replace(/^https?:\/\//, "").replace(/\/$/, ""), snap.sessionId].join(" · "));
 
 /**
  * The header. Plain: "◆ Pluswithai · bug hunt" and the project, site, agents, session and watch link on their own
@@ -269,33 +269,27 @@ const detailsOf = (project: string, snap: HuntSnapshot) => [project, snap.site.r
  * the header changes while the hunt runs: the counts are in the bottom block.
  */
 export function headerLines(p: Palette, project: string, snap: HuntSnapshot, banner?: string[], columns = 100): string[] {
+  // Like a bug's video: only a web link is shown.
+  const watch = webLink(snap.watchUrl);
   if (!banner) {
     const agents = snap.agents.granted === snap.agents.requested ? String(snap.agents.granted) : `${snap.agents.granted} of ${snap.agents.requested} asked for`;
     return [
       `${PAD}${p.green("◆")} ${p.bold("Pluswithai")} ${p.dim("· bug hunt")}`,
       `${PAD}${p.dim("project")}  ${project}`,
-      `${PAD}${p.dim("site   ")}  ${snap.site}`,
+      `${PAD}${p.dim("site   ")}  ${oneLine(snap.site)}`,
       `${PAD}${p.dim("agents ")}  ${agents}`,
       `${PAD}${p.dim("session")}  ${snap.sessionId}`,
       // The watch page needs no sign-in, so it is safe to show to a caller with only an API key.
-      ...(snap.watchUrl ? [`${PAD}${p.dim("watch  ")}  ${p.link(snap.watchUrl)}`] : []),
+      ...(watch ? [`${PAD}${p.dim("watch  ")}  ${p.link(watch)}`] : []),
       "",
     ];
   }
-  const fits = columns >= PAD.length + WORDMARK_WIDTH;
   return [
-    ...(fits ? [...banner.map((line) => `${PAD}${line}`), ""] : [`${PAD}${p.bold(p.green("Pluswithai"))}`]),
+    ...bannerLines(p, banner, columns),
     `${PAD}${p.dim(`bug hunt  ${fit(detailsOf(project, snap), Math.max(10, columns - PAD.length - 10))}`)}`,
-    ...(snap.watchUrl ? [`${PAD}${p.dim("watch")}  ${p.link(snap.watchUrl)}`] : []),
+    ...(watch ? [`${PAD}${p.dim("watch")}  ${p.link(watch)}`] : []),
     "",
   ];
-}
-
-/** Terminal rows a printed line takes, its escape codes left out and its wrapping counted. */
-export function rowsOf(line: string, columns: number): number {
-  // eslint-disable-next-line no-control-regex
-  const visible = line.replace(/\u001b\]8;;[^\u001b]*\u001b\\/g, "").replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
-  return Math.max(1, Math.ceil(visible.length / Math.max(1, columns)));
 }
 
 export function createHuntView(opts: ViewOptions): HuntView {
@@ -329,10 +323,8 @@ function textView(opts: ViewOptions): HuntView {
   const say = (lines: string[]) => opts.write(lines.map((l) => `${l}\n`).join(""));
   let header = false;
   let latest: HuntSnapshot | null = null;
-  /** The bottom block as drawn, and the rows it takes (its lines may wrap). */
-  let liveDrawn: string[] = [];
-  let liveHeight = 0;
-  const rowsIn = (lines: string[]) => lines.reduce((n, l) => n + rowsOf(l, w), 0);
+  /** The bottom block: the new-bug highlight, the team and the status line. */
+  const bottom = liveBlock({ write: opts.write, live: opts.live, columns: opts.columns });
   let frame = 0;
   /** Bug numbers in order of arrival (#1, #2…), by id. */
   const numbers = new Map<string, number>();
@@ -353,30 +345,15 @@ function textView(opts: ViewOptions): HuntView {
     const lit = highlights.map(({ bug, n }) => {
       const sev = severityOf(bug.severity);
       const head = `NEW  #${n}`;
-      return `${PAD}${p.sev[sev]("▌")} ${p.bold(p.sev[sev](head))}  ${fit(bug.title, width(w) - PAD.length - head.length - 5)}`;
+      return `${PAD}${p.sev[sev]("▌")} ${p.bold(p.sev[sev](head))}  ${fit(oneLine(bug.title), width(w) - PAD.length - head.length - 5)}`;
     });
     // The hunt's state and counts, here and not in the header: this block is redrawn on every tick.
     const footer = `${statusLine(p, latest, Math.floor(frame / 2) % 2 === 1)}  ${p.dim(`·  ${latest.creditsUsed.toLocaleString("en-US")} credits  ·  Ctrl+C to detach`)}`;
     return ["", ...(lit.length ? [...lit, ""] : []), ...teamBlock(p, latest, now, { spinner: spin(), areaSince }), "", PAD + footer];
   };
   /** Clears the bottom block, prints what is new above it, and draws the block again. */
-  const render = (above: string[]) => {
-    if (!opts.live) {
-      if (above.length) say(above);
-      return;
-    }
-    let text = liveHeight ? `${ESC}${liveHeight}F${ESC}J` : "";
-    text += above.map((l) => `${l}\n`).join("");
-    const live = liveLines();
-    text += live.map((l) => `${l}\n`).join("");
-    liveDrawn = live;
-    liveHeight = rowsIn(live);
-    opts.write(text);
-  };
-  const clearLive = () => {
-    if (opts.live && liveHeight) opts.write(`${ESC}${liveHeight}F${ESC}J`);
-    liveHeight = 0;
-  };
+  const render = (above: string[]) => bottom.render(above, opts.live ? liveLines() : []);
+  const clearLive = () => bottom.clear();
 
   return {
     // A terminal goes straight to the header; logs (CI, pipes) keep these lines.
@@ -412,9 +389,9 @@ function textView(opts: ViewOptions): HuntView {
     },
     tick: () => {
       const size = opts.size?.();
-      if (size && size.columns !== w) {
+      if (size) {
         w = size.columns;
-        liveHeight = rowsIn(liveDrawn);
+        bottom.resize(w);
       }
       frame++;
       render([]);

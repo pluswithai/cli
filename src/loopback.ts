@@ -6,8 +6,9 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { win32 } from "node:path";
 import type { Env } from "./config.js";
-import type { CallbackServer } from "./login.js";
+import type { CallbackReply, CallbackServer } from "./login.js";
 
 const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -33,13 +34,22 @@ export async function startCallbackServer(): Promise<CallbackServer> {
       new Promise((resolve) => {
         const timer = setTimeout(() => resolve(null), timeoutMs);
         server.on("request", (req, res) => {
-          const url = new URL(String(req.url), redirectUri);
-          // Favicons and anything else the browser asks for.
-          if (url.pathname !== "/callback") {
-            res.writeHead(404, { Connection: "close" }).end();
+          let url: URL;
+          let answer: CallbackReply;
+          try {
+            url = new URL(String(req.url), redirectUri);
+            // Favicons and anything else the browser asks for.
+            if (url.pathname !== "/callback") {
+              res.writeHead(404, { Connection: "close" }).end();
+              return;
+            }
+            answer = reply(url.searchParams);
+          } catch {
+            // A request this listener cannot read is turned away; the wait goes on.
+            res.writeHead(400, { Connection: "close" }).end();
             return;
           }
-          const { ok, message, redirect } = reply(url.searchParams);
+          const { ok, message, redirect, settle = true } = answer;
           if (redirect) {
             // The server's page for this outcome (e.g. the waitlist): the person sees it as if the CLI were not there.
             res.writeHead(302, { Location: redirect, "Cache-Control": "no-store", Connection: "close" }).end();
@@ -47,6 +57,7 @@ export async function startCallbackServer(): Promise<CallbackServer> {
             res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
             res.end(callbackPage(ok, message));
           }
+          if (!settle) return;
           clearTimeout(timer);
           resolve(url.searchParams);
         });
@@ -59,20 +70,23 @@ export async function startCallbackServer(): Promise<CallbackServer> {
   };
 }
 
-/** $BROWSER when set; else open (macOS), start (Windows) or xdg-open. */
-export function browserCommand(platform: string, url: string, env: Env): { command: string; args: string[]; verbatim: boolean } {
-  if (env.BROWSER) return { command: env.BROWSER, args: [url], verbatim: false };
-  if (platform === "darwin") return { command: "open", args: [url], verbatim: false };
-  // `start` is a cmd built-in; "" is its window title, and ^ keeps cmd from splitting the URL at &.
-  if (platform === "win32") return { command: "cmd", args: ["/c", "start", '""', url.replace(/&/g, "^&")], verbatim: true };
-  return { command: "xdg-open", args: [url], verbatim: false };
+/** $BROWSER when set; else open (macOS), the system's URL handler (Windows) or xdg-open. */
+export function browserCommand(platform: string, url: string, env: Env): { command: string; args: string[] } {
+  if (env.BROWSER) return { command: env.BROWSER, args: [url] };
+  if (platform === "darwin") return { command: "open", args: [url] };
+  if (platform === "win32") {
+    // An absolute program and no shell: nothing in the URL is ever read as a command.
+    const root = env.SystemRoot && win32.isAbsolute(env.SystemRoot) ? env.SystemRoot : "C:\\Windows";
+    return { command: win32.join(root, "System32", "rundll32.exe"), args: ["url.dll,FileProtocolHandler", url] };
+  }
+  return { command: "xdg-open", args: [url] };
 }
 
 /** True once the opener started; false when it could not (no such command). The browser itself is not awaited. */
 export function openBrowser(url: string, platform: string, env: Env, spawn: typeof nodeSpawn = nodeSpawn): Promise<boolean> {
-  const { command, args, verbatim } = browserCommand(platform, url, env);
+  const { command, args } = browserCommand(platform, url, env);
   return new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: "ignore", detached: true, windowsVerbatimArguments: verbatim });
+    const child = spawn(command, args, { stdio: "ignore", detached: true });
     child.once("error", () => resolve(false));
     child.once("spawn", () => {
       child.unref();

@@ -1,0 +1,6 @@
+{
+  "name": "pluswithai-device-host",
+  "private": true,
+  "type": "module",
+  "description": "Drives this computer's emulators and simulators for pluswithai device connect."
+}

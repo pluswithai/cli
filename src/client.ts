@@ -5,6 +5,7 @@
  */
 import { redact } from "./config.js";
 import { VERSION } from "./version.js";
+import { plain } from "./terminal.js";
 
 export type RunStatus = "queued" | "running" | "passed" | "failed" | "error";
 
@@ -48,7 +49,6 @@ export interface ExportedFiles {
 export interface Me {
   userId: string;
   email: string | null;
-  isAdmin?: boolean;
 }
 
 /** Bug hunts over the API. */
@@ -77,7 +77,6 @@ export interface HuntStartBody {
   agents?: number;
   context?: string;
   pool: HuntPool;
-  model?: string;
 }
 
 export interface HuntTeamMember {
@@ -94,7 +93,7 @@ export interface HuntTeamMember {
  * of the area or the agent that found it: they are how the hunt was split, not part of the bug.
  */
 export interface HuntBug {
-  /** Opaque: the board card's id, or "agent:title" before the card exists. */
+  /** Opaque id. */
   id: string;
   title: string;
   severity: Severity;
@@ -165,14 +164,23 @@ export interface BearerSource {
 
 export const apiKeyAuth = (apiKey: string): BearerSource => ({ token: async () => apiKey });
 
-/** One request with the source's bearer; on a 401 the source may renew it once, and the request is sent again. */
+/**
+ * One request with the source's bearer; on a 401 the source may renew it once, and the request is sent again.
+ * Each send gets `timeoutMs` of its own (reading the answer included): a renew never eats into the retry's time.
+ */
 export async function fetchWithBearer(
   doFetch: typeof fetch,
   auth: BearerSource,
   url: string,
   init: RequestInit & { headers: Record<string, string> },
+  timeoutMs: number,
 ): Promise<Response> {
-  const send = async () => doFetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${await auth.token()}` } });
+  // The API never redirects: a redirect is refused, so the bearer is never sent on to another address (some fetch
+  // may keep it on a cross-origin redirect).
+  const send = async () => {
+    const token = await auth.token();
+    return doFetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs), headers: { ...init.headers, Authorization: `Bearer ${token}` } });
+  };
   const res = await send();
   if (res.status !== 401 || !auth.renew || !(await auth.renew())) return res;
   await res.body?.cancel();
@@ -196,9 +204,10 @@ export class Client {
     return (await this.request<{ projects: Project[] }>("GET", "/projects")).projects;
   }
 
-  /** The files HEAD tracks, portable (no container paths, no secrets). Pro: 402 otherwise. */
+  /** The files HEAD tracks, portable (no server paths, no secrets). Pro: 402 otherwise. */
   exportFiles(project: string): Promise<ExportedFiles> {
-    return this.request<ExportedFiles>("GET", `/projects/${encodeURIComponent(project)}/export`);
+    // Files keep every byte: they are written to disk, never printed.
+    return this.request<ExportedFiles>("GET", `/projects/${encodeURIComponent(project)}/export`, undefined, { raw: true });
   }
 
   async testFiles(project: string): Promise<string[]> {
@@ -224,7 +233,7 @@ export class Client {
     return (await this.request<{ results: RunResult[] }>("POST", `/projects/${encodeURIComponent(project)}/run-tests`, body)).results;
   }
 
-  /** A new project (one project per run). */
+  /** Creates a project. */
   async createProject(name: string, url: string): Promise<void> {
     await this.request<unknown>("POST", "/projects", { name, url });
   }
@@ -244,7 +253,8 @@ export class Client {
     return this.request<{ sessionId: string; status: string }>("POST", path, {});
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  /** `raw`: the answer as sent; otherwise every string in it is `plain` (printed in a terminal). */
+  private async request<T>(method: string, path: string, body?: unknown, { raw = false }: { raw?: boolean } = {}): Promise<T> {
     const host = new URL(this.opts.apiUrl).host;
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -260,8 +270,7 @@ export class Client {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      }, REQUEST_TIMEOUT_MS);
     } catch (e) {
       // The login could not give a token (expired, or its refresh failed): already a clean message.
       if (e instanceof ApiError) throw e;
@@ -292,13 +301,13 @@ export class Client {
       throw new ApiError(this.clean(`${res.status} ${message}`), res.status, transient, retryAfter);
     }
     try {
-      return JSON.parse(text) as T;
+      return (raw ? JSON.parse(text) : JSON.parse(text, (_key, value: unknown) => (typeof value === "string" ? plain(value) : value))) as T;
     } catch {
       throw new ApiError(`${res.status} Unexpected response from the API`, res.status, false);
     }
   }
 
   private clean(message: string): string {
-    return redact(message);
+    return redact(plain(message));
   }
 }

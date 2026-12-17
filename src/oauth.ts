@@ -1,20 +1,25 @@
 /**
  * The OAuth 2.1 client side of `pluswithai login`: the same authorization
- * server Claude and other MCP clients use. Discovery (RFC 8414), dynamic
+ * server MCP clients use. Discovery (RFC 8414), dynamic
  * registration of a public client (RFC 7591), PKCE S256 (RFC 7636), a
  * loopback redirect (RFC 8252), refresh, and revocation (RFC 7009) when the
  * server offers it. Every failure is an ApiError, safe to print.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { ApiError } from "./client.js";
-import { redact } from "./config.js";
+import { loopbackHost, redact } from "./config.js";
+import { plain } from "./terminal.js";
 import { VERSION } from "./version.js";
 
 export const CLI_CLIENT_NAME = "Pluswithai CLI";
 /** Registered without a port: the server accepts it on any loopback port (RFC 8252 §7.3). */
 export const LOOPBACK_REDIRECT = "http://127.0.0.1/callback";
-export const LOGIN_SCOPE = "read run write";
+/** What sharing devices needs (pluswithai device connect); a login from before it lacks it. */
+export const DEVICE_SCOPE = "device:connect";
+export const LOGIN_SCOPE = `read run write ${DEVICE_SCOPE}`;
 const REQUEST_TIMEOUT_MS = 30_000;
+/** At most this much of a server's error text is shown. */
+const MAX_DETAIL = 200;
 
 export interface ServerMetadata {
   issuer: string;
@@ -50,6 +55,8 @@ async function call(doFetch: Fetch, url: string, init: RequestInit): Promise<Res
   const host = new URL(url).host;
   try {
     return await doFetch(url, {
+      // Codes and tokens travel in these bodies: a redirect never carries them on to another address.
+      redirect: "error",
       ...init,
       headers: { Accept: "application/json", "User-Agent": `pluswithai-cli/${VERSION}`, ...(init.headers as Record<string, string>) },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -71,7 +78,7 @@ async function readJson<T>(res: Response, what: string): Promise<T> {
     body = null;
   }
   if (!res.ok || !body || typeof body !== "object") {
-    const detail = body ? String(body.error_description ?? body.error ?? "") : "";
+    const detail = body ? redact(plain(String(body.error_description ?? body.error ?? ""))).slice(0, MAX_DETAIL) : "";
     throw new ApiError(redact(`${res.status} ${what} failed${detail ? `: ${detail}` : ""}`), res.status, res.status === 429 || res.status >= 500);
   }
   return body as T;
@@ -115,14 +122,34 @@ const form = (fields: Record<string, string>): RequestInit => ({
   body: new URLSearchParams(fields).toString(),
 });
 
+/** An https address, or http on this computer (local development). */
+function secureEndpoint(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || (url.protocol === "http:" && loopbackHost(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
 /** The authorization server's metadata, at the API's root (RFC 8414). */
 export async function discover(doFetch: Fetch, apiUrl: string): Promise<ServerMetadata> {
   const res = await call(doFetch, `${apiUrl}/.well-known/oauth-authorization-server`, { method: "GET" });
   if (res.status === 404) throw new ApiError(`${apiUrl} does not offer browser login. Use PLUSWITHAI_API_KEY instead.`, 404, false);
   const meta = await readJson<ServerMetadata & { code_challenge_methods_supported?: unknown }>(res, "Reading the login settings");
   const methods = meta.code_challenge_methods_supported;
+  // The browser's answer is checked against the issuer: a server that names none cannot be checked.
+  if (typeof meta.issuer !== "string" || !meta.issuer) {
+    throw new ApiError(`${apiUrl} gave login settings without an issuer. Use PLUSWITHAI_API_KEY instead.`, res.status, false);
+  }
   if (typeof meta.authorization_endpoint !== "string" || typeof meta.token_endpoint !== "string" || !Array.isArray(methods) || !methods.includes("S256")) {
     throw new ApiError(`${apiUrl} does not offer browser login with PKCE. Use PLUSWITHAI_API_KEY instead.`, res.status, false);
+  }
+  // Codes, tokens and refresh tokens go to these: never in clear text, never to something that is not a web address.
+  const endpoints = [meta.authorization_endpoint, meta.token_endpoint, meta.registration_endpoint, meta.revocation_endpoint];
+  if (!endpoints.every((e) => e === undefined || e === null || secureEndpoint(e))) {
+    throw new ApiError(`${apiUrl} gave login addresses that are not https. Use PLUSWITHAI_API_KEY instead.`, res.status, false);
   }
   return meta;
 }

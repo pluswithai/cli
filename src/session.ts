@@ -70,6 +70,8 @@ export class LoginSession implements BearerSource {
       expiresAt: now + tokens.expires_in * 1000,
       scope: tokens.scope,
       savedAt: now,
+      // Set by "device connect" after this session started reading.
+      ...(onDisk.machineId ? { machineId: onDisk.machineId } : {}),
     };
     await this.deps.store.write(this.creds);
     return true;

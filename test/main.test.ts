@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { resolve } from "node:path";
+import { fakeHostProcess, fakeIo, READY_TOOLS, scriptedPrompt } from "./device-fakes.js";
 import { main, type MainDeps } from "../src/main.js";
 import { VERSION } from "../src/version.js";
 import { run } from "./fixtures.js";
@@ -16,7 +18,7 @@ interface FakeApi {
   route?: (method: string, path: string) => Response | undefined;
   /** Exit code per spawned command ("npm", "npx playwright install", "npx playwright test"). */
   spawn?: (command: string, args: string[]) => number;
-  terminal?: { tty: boolean; columns: number; rows?: number; errTty?: boolean };
+  terminal?: { tty: boolean; columns: number; rows?: number; errTty?: boolean; inTty?: boolean };
   /** What the browser brings back to the login's listener, given the authorize URL; null: it never comes. */
   callback?: (authorize: URL) => Record<string, string> | null;
   /** Whether a browser could be opened. */
@@ -66,7 +68,7 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
       const msg = JSON.parse(String(init?.body)) as { id?: number; method: string };
       return msg.id === undefined ? new Response(null, { status: 202 }) : json({ jsonrpc: "2.0", id: msg.id, result: { echoed: msg.method } });
     }
-    if (path === "/me") return json({ userId: "u1", email: null, isAdmin: false });
+    if (path === "/me") return json({ userId: "u1", email: null, extra: "not printed" });
     if (path === "/projects/shop/export") return json(EXPORT);
     if (path === "/projects") return json({ projects: [{ name: "shop", url: "https://shop.example", createdAt: "2026-01-02T00:00:00Z" }] });
     if (path === "/projects/shop/test-files") return json({ files: api.files ?? Object.keys(api.script ?? {}) });
@@ -97,6 +99,10 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
     sleep: async (ms) => { t += ms; },
     now: () => t,
     stdinLines: async function* () {},
+    device: fakeIo({}),
+    prompt: () => {
+      throw new Error("no prompt in this test");
+    },
     writeFile: async (p, d) => { files[p] = d; },
     appendFile: async (p, d) => { files[p] = (files[p] ?? "") + d; },
     readText: async (p) => disk[p] ?? null,
@@ -114,7 +120,7 @@ function harness(argv: string[], api: FakeApi = {}, env: Record<string, string |
         const authorize = new URL(printed![0]);
         const fields = api.callback
           ? api.callback(authorize)
-          : { code: "pwacode_1", state: authorize.searchParams.get("state")!, iss: "http://api.test" };
+          : { code: "pwacode_1", state: authorize.searchParams.get("state")!, iss: "https://api.test" };
         if (!fields) return null;
         const q = new URLSearchParams(fields);
         replies.push(reply(q));
@@ -193,7 +199,8 @@ describe("main — read commands", () => {
   it("whoami --json", async () => {
     const h = harness(["whoami", "--json"]);
     await main(h.deps);
-    expect(JSON.parse(h.out())).toEqual({ userId: "u1", email: null, isAdmin: false, auth: "api-key", apiUrl: "https://api.pluswithai.com", credentialsFile: null });
+    // Only the named fields: anything else the server sends (here "extra") is not printed.
+    expect(JSON.parse(h.out())).toEqual({ userId: "u1", email: null, auth: "api-key", apiUrl: "https://api.pluswithai.com" });
   });
 
   it("projects, as text and JSON", async () => {
@@ -278,6 +285,13 @@ describe("main — API errors", () => {
     bug.deps.stdout = () => { throw new Error(`stdout closed ${KEY}`); };
     expect(await main(bug.deps)).toBe(3);
     expect(bug.err()).toContain("unexpected error: stdout closed pwai_…");
+  });
+
+  it("an unexpected error is printed without control characters", async () => {
+    const h = harness(["projects"]);
+    h.deps.stdout = () => { throw new Error("bad\u001b]0;title\u0007 end"); };
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toContain("unexpected error: bad]0;title end\n");
   });
 
   it("a non-Error throw is reported too", async () => {
@@ -418,6 +432,11 @@ describe("main — pull and local (a local run)", () => {
     expect(await main(h.deps)).toBe(0);
     expect(JSON.parse(h.out())).toMatchObject({ dir: "x", written: 1, removed: 1, skipped: ["../evil"] });
     expect(h.err()).toContain("skipped 1 file(s) with unsafe paths: ../evil");
+    const odd = harness(["pull", "-p", "shop", "--dir", "x"], {
+      route: (_m, path) => (path === "/projects/shop/export" ? json({ headOid: "h", files: [{ path: "../\u001b[2Jx", base64: "", size: 0 }] }) : undefined),
+    });
+    expect(await main(odd.deps)).toBe(0);
+    expect(odd.err()).toContain("unsafe paths: ../[2Jx\n");
     const plain = harness(["pull", "-p", "shop", "--dir", "x"]);
     plain.disk["x/.pluswithai/pulled.json"] = JSON.stringify(["old.ts"]);
     expect(await main(plain.deps)).toBe(0);
@@ -433,6 +452,13 @@ describe("main — pull and local (a local run)", () => {
       "npx playwright test tests/checkout.spec.ts --headed",
     ]);
     expect(h.spawned[2]).toMatchObject({ cwd: "pluswithai/shop", env: { PLUSWITHAI_BASE_URL: "http://localhost:3000" } });
+    // The project's own code never gets the API key, under any spelling of its name.
+    const keyed = harness(["local", "-p", "shop"], {}, { pluswithai_api_key: KEY, OTHER: "kept" });
+    expect(await main(keyed.deps)).toBe(0);
+    for (const s of keyed.spawned) {
+      expect(Object.keys(s.env).map((k) => k.toUpperCase())).not.toContain("PLUSWITHAI_API_KEY");
+      expect(s.env.OTHER).toBe("kept");
+    }
     const failing = harness(["local", "-p", "shop", "--dir", "w"], { spawn: (c, a) => (a[1] === "test" ? 1 : 0) });
     expect(await main(failing.deps)).toBe(1);
   });
@@ -627,11 +653,183 @@ describe("main — login, logout and the stored login", () => {
   }
 
   /** Another command on the same machine (same disk), with the same server. */
-  function next(argv: string[], state: Awaited<ReturnType<typeof loggedIn>>, env: Record<string, string | undefined> = NO_KEY) {
-    const h = harness(argv, { auth: state.auth }, env);
+  function next(argv: string[], state: Awaited<ReturnType<typeof loggedIn>>, env: Record<string, string | undefined> = NO_KEY, route?: FakeApi["route"]) {
+    const h = harness(argv, { auth: state.auth, ...(route ? { route } : {}) }, env);
     Object.assign(h.disk, state.disk);
     return h;
   }
+
+  it("device connect gives this computer one id, kept with the login, and asks for a ticket with it", async () => {
+    const state = await loggedIn();
+    const route = (method: string, path: string) =>
+      path === "/devices/ticket"
+        ? json({ error: "Your account cannot connect its own devices yet.", code: "beta" }, 403)
+        : path === "/devices"
+          ? method === "POST"
+            ? new Response(null, { status: 204 })
+            : json({ devices: [{ id: "Pixel_8", name: "Pixel_8", platform: "android", state: "off" }] })
+          : undefined;
+    const h = next(["device", "connect", "--all"], state, NO_KEY, route);
+    h.deps.device = fakeIo(READY_TOOLS);
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toBe("error: Your account cannot connect its own devices yet.\n");
+    const ticket = h.fetchFn.mock.calls.find((c) => String(c[0]).endsWith("/devices/ticket"))!;
+    expect(new Headers((ticket[1] as RequestInit).headers).get("Authorization")).toMatch(/^Bearer /);
+    const id = JSON.parse(h.disk[CREDS_FILE]!).machineId as string;
+    expect(id).toMatch(/^m-[0-9a-f]{18}$/);
+
+    const again = next(["device", "connect", "--all"], { ...state, disk: h.disk }, NO_KEY, route);
+    again.deps.device = fakeIo(READY_TOOLS);
+    expect(await main(again.deps)).toBe(3);
+    expect(JSON.parse(again.disk[CREDS_FILE]!).machineId).toBe(id);
+  });
+
+  /** A server that refuses the connect ticket, so the command ends right after the host and the pick. */
+  const refusing = (method: string, path: string) =>
+    path === "/devices/ticket"
+      ? json({ error: "Your account cannot connect its own devices yet.", code: "beta" }, 403)
+      : path === "/devices"
+        ? method === "POST"
+          ? new Response(null, { status: 204 })
+          : json({ devices: [{ id: "Pixel_8", name: "Pixel_8", platform: "android", state: "off" }] })
+        : undefined;
+
+  it("the computer's id is added to the login as it is on disk now, never to the copy read at the start", async () => {
+    const state = await loggedIn();
+    const first = JSON.parse(state.disk[CREDS_FILE]!) as Record<string, unknown>;
+    // Another pluswithai process refreshed the login after this one read it: its tokens are the live ones.
+    const rotated = JSON.stringify({ ...first, refreshToken: "rotated-by-another-process", accessToken: "newer" });
+    const h = next(["device", "connect", "--all"], state, NO_KEY, refusing);
+    h.deps.device = fakeIo(READY_TOOLS);
+    let reads = 0;
+    const readText = h.deps.readText;
+    h.deps.readText = async (p) => (p === CREDS_FILE && ++reads > 1 ? rotated : readText(p));
+    expect(await main(h.deps)).toBe(3);
+    const saved = JSON.parse(h.disk[CREDS_FILE]!) as Record<string, unknown>;
+    expect(saved.refreshToken).toBe("rotated-by-another-process");
+    expect(saved.machineId).toMatch(/^m-[0-9a-f]{18}$/);
+
+    // The other process already gave this computer its id: that one is used, and nothing is written.
+    const given = next(["device", "connect", "--all"], state, NO_KEY, refusing);
+    given.deps.device = fakeIo(READY_TOOLS);
+    reads = 0;
+    const withId = JSON.stringify({ ...first, machineId: "m-fromtheother1" });
+    given.deps.readText = async (p) => (p === CREDS_FILE && ++reads > 1 ? withId : state.disk[p] ?? null);
+    const before = given.disk[CREDS_FILE];
+    expect(await main(given.deps)).toBe(3);
+    expect(given.disk[CREDS_FILE]).toBe(before);
+    const url = given.fetchFn.mock.calls.map((c) => String(c[0]));
+    expect(url.some((u) => u.endsWith("/devices/ticket"))).toBe(true);
+
+    // Logged out meanwhile (or into another API): the login this command started with gets the id.
+    for (const gone of [null, JSON.stringify({ ...first, apiUrl: "https://other.example" })]) {
+      const out = next(["device", "connect", "--all"], state, NO_KEY, refusing);
+      out.deps.device = fakeIo(READY_TOOLS);
+      reads = 0;
+      out.deps.readText = async (p) => (p === CREDS_FILE && ++reads > 1 ? gone : state.disk[p] ?? null);
+      expect(await main(out.deps)).toBe(3);
+      const kept = JSON.parse(out.disk[CREDS_FILE]!) as Record<string, unknown>;
+      expect(kept.refreshToken).toBe(first.refreshToken);
+      expect(kept.machineId).toMatch(/^m-[0-9a-f]{18}$/);
+    }
+  });
+
+  it("device connect refreshes the login when the server refuses a token that still looked good", async () => {
+    const state = await loggedIn();
+    let tickets = 0;
+    const route = (method: string, path: string) =>
+      path === "/devices/ticket" && ++tickets === 1 ? new Response("", { status: 401 }) : refusing(method, path);
+    const h = next(["device", "connect", "--all"], state, NO_KEY, route);
+    h.deps.device = fakeIo(READY_TOOLS);
+    const before = JSON.parse(h.disk[CREDS_FILE]!).refreshToken as string;
+    expect(await main(h.deps)).toBe(3);
+    // Asked twice, the second time with the refreshed login; the first 401 was not the end.
+    expect(tickets).toBe(2);
+    expect(JSON.parse(h.disk[CREDS_FILE]!).refreshToken).not.toBe(before);
+    expect(h.err()).toBe("error: Your account cannot connect its own devices yet.\n");
+  });
+
+  it("device connect --host takes a relative folder: the host starts in it by its full path", async () => {
+    const state = await loggedIn();
+    const h = next(["device", "connect", "--all", "--host", "some/mobile-host"], state, NO_KEY, refusing);
+    const spawned: Array<{ args: string[]; cwd: string }> = [];
+    h.deps.device = fakeIo(READY_TOOLS, {
+      spawnHost: (_command, args, opts) => {
+        spawned.push({ args, cwd: opts.cwd });
+        return fakeHostProcess();
+      },
+    });
+    expect(await main(h.deps)).toBe(3);
+    expect(spawned).toEqual([{ args: [resolve("some/mobile-host", "server.mjs")], cwd: resolve("some/mobile-host") }]);
+  });
+
+  it("device connect asks when stdin and stderr are a terminal, whatever stdout is", async () => {
+    const state = await loggedIn();
+    // `pluswithai device connect | tee log`: stdout is a pipe, the person can still answer.
+    const piped = harness(["device", "connect"], { auth: state.auth, route: refusing, terminal: { tty: false, columns: 80, errTty: true, inTty: true } }, NO_KEY);
+    Object.assign(piped.disk, state.disk);
+    const io = fakeIo(READY_TOOLS);
+    io.answers.push("all");
+    piped.deps.device = io;
+    expect(await main(piped.deps)).toBe(3);
+    expect(piped.out()).toContain("Sharing Pixel_8");
+
+    // `pluswithai device connect < /dev/null`: nobody to answer, so it does not ask.
+    for (const terminal of [{ tty: true, columns: 80, errTty: true, inTty: false }, { tty: true, columns: 80, errTty: false, inTty: true }]) {
+      const mute = harness(["device", "connect"], { auth: state.auth, route: refusing, terminal }, NO_KEY);
+      Object.assign(mute.disk, state.disk);
+      mute.deps.device = fakeIo(READY_TOOLS);
+      expect(await main(mute.deps)).toBe(2);
+      expect(mute.err()).toContain("No terminal to ask");
+    }
+  });
+
+  it("device connect on a terminal draws its view, and its errors keep the margin", async () => {
+    const state = await loggedIn();
+    const h = harness(["device", "connect", "--all"], { auth: state.auth, route: refusing, terminal: { tty: true, columns: 100, errTty: true, inTty: true } }, NO_KEY);
+    Object.assign(h.disk, state.disk);
+    h.deps.device = fakeIo(READY_TOOLS);
+    expect(await main(h.deps)).toBe(3);
+     
+    const shown = h.out().replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+    expect(shown).toContain("  device connect · Ana's MacBook Pro\n");
+    expect(shown).toContain("  ✓ Sharing Pixel_8\n");
+    expect(shown).not.toContain('as "Ana');
+    expect(h.err()).toBe("  \u001b[31merror:\u001b[0m Your account cannot connect its own devices yet.\n");
+
+    // The same in a pipe: the plain lines, nothing drawn.
+    const piped = next(["device", "connect", "--all"], state, NO_KEY, refusing);
+    piped.deps.device = fakeIo(READY_TOOLS);
+    expect(await main(piped.deps)).toBe(3);
+    expect(piped.out()).toBe('Sharing Pixel_8 as "Ana\'s MacBook Pro".\n');
+    expect(piped.err()).toBe("error: Your account cannot connect its own devices yet.\n");
+  });
+
+  it("login on a terminal waits for the browser with a spinner; CI and pipes get the line", async () => {
+    const auth = fakeAuthServer({ anyLoopbackPort: true });
+    const h = harness(["login", "--no-browser"], { auth, callback: approving(auth), terminal: { tty: true, columns: 100, errTty: true } }, NO_KEY);
+    expect(await main(h.deps)).toBe(0);
+    expect(h.err()).toContain(`${CLEAR_LINE}  ⠋ Waiting for you to approve in the browser (up to 5 minutes)…`);
+    expect(h.spinners()).toEqual({ started: 1, stopped: 1 });
+
+    const ci = harness(["login", "--no-browser"], { auth, callback: approving(auth), terminal: { tty: true, columns: 100, errTty: true } }, { ...NO_KEY, CI: "true" });
+    expect(await main(ci.deps)).toBe(0);
+    expect(ci.err()).toContain("Waiting for you to approve in the browser (up to 5 minutes)…\n");
+    expect(ci.spinners().started).toBe(0);
+  });
+
+  it("the computer's id survives a refresh and a new login to the same API", async () => {
+    const state = await loggedIn();
+    state.disk[CREDS_FILE] = JSON.stringify({ ...JSON.parse(state.disk[CREDS_FILE]!), machineId: "m-keepme123", expiresAt: 0 });
+    const h = next(["projects"], state);
+    expect(await main(h.deps)).toBe(0);
+    expect(JSON.parse(h.disk[CREDS_FILE]!).machineId).toBe("m-keepme123");
+
+    const relogin = harness(["login", "--no-browser"], { auth: state.auth, callback: approving(state.auth) }, NO_KEY);
+    Object.assign(relogin.disk, h.disk);
+    expect(await main(relogin.deps)).toBe(0);
+    expect(JSON.parse(relogin.disk[CREDS_FILE]!).machineId).toBe("m-keepme123");
+  });
 
   it("login prints the page, waits for the browser, saves the login and says where", async () => {
     const { login: h, disk } = await loggedIn();
@@ -685,7 +883,8 @@ describe("main — login, logout and the stored login", () => {
     expect(who.out()).not.toContain(CREDS_FILE);
     const whoJson = next(["whoami", "--json"], state);
     await main(whoJson.deps);
-    expect(JSON.parse(whoJson.out())).toEqual({ userId: "u-login", email: null, isAdmin: false, auth: "login", apiUrl: API, credentialsFile: CREDS_FILE });
+    expect(JSON.parse(whoJson.out())).toEqual({ userId: "u-login", email: null, auth: "login", apiUrl: API });
+    expect(whoJson.out()).not.toContain(CREDS_FILE);
     const projects = next(["projects", "--json"], state, { PLUSWITHAI_API_KEY: undefined });
     expect(await main(projects.deps)).toBe(0);
     expect(JSON.parse(projects.out())[0].name).toBe("mine");
@@ -713,6 +912,132 @@ describe("main — login, logout and the stored login", () => {
     const h = harness(["projects"], {}, { PLUSWITHAI_API_KEY: undefined });
     expect(await main(h.deps)).toBe(2);
     expect(h.err()).toContain('Not logged in. Run "pluswithai login", or set PLUSWITHAI_API_KEY');
+  });
+
+  describe("signing in on the way", () => {
+    const strip = (t: string) => t.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "");
+    /** A person's terminal: stdin answers and stderr is read. */
+    const TERM = { tty: true, columns: 100, inTty: true, errTty: true };
+    const fresh = (argv: string[], env: Record<string, string | undefined> = NO_KEY, extra: Partial<FakeApi> = {}) => {
+      const auth = fakeAuthServer({ anyLoopbackPort: true, email: "me@example.com" });
+      return { auth, h: harness(argv, { auth, callback: approving(auth), terminal: TERM, ...extra }, env) };
+    };
+
+    it("not logged in at a terminal: signs in first, then does what was asked; the login is kept", async () => {
+      const { h } = fresh(["projects", "--json"]);
+      expect(await main(h.deps)).toBe(0);
+      expect(h.err()).toContain("Not logged in: signing in first.\n");
+      expect(h.err()).toContain(`${API}/oauth/authorize?`);
+      expect(strip(h.err())).toContain("✓ Logged in as me@example.com (api.test).\n");
+      expect(h.opened).toHaveLength(1);
+      // stdout is the command's alone: a script reading --json gets only the projects.
+      expect(JSON.parse(h.out())[0].name).toBe("mine");
+      expect(JSON.parse(h.disk[CREDS_FILE]!)).toMatchObject({ apiUrl: API, account: { email: "me@example.com" } });
+    });
+
+    it("a pipe, CI, a set key or the MCP proxy never open a browser: they say how to log in", async () => {
+      const pipe = harness(["projects"], {}, NO_KEY);
+      expect(await main(pipe.deps)).toBe(2);
+      expect(pipe.err()).toContain('Not logged in. Run "pluswithai login"');
+      const ci = fresh(["projects"], { ...NO_KEY, CI: "true" }).h;
+      expect(await main(ci.deps)).toBe(2);
+      expect(ci.opened).toEqual([]);
+      const halfTerminal = harness(["projects"], { terminal: { ...TERM, inTty: false } }, NO_KEY);
+      expect(await main(halfTerminal.deps)).toBe(2);
+      const mcp = fresh(["mcp"]).h;
+      expect(await main(mcp.deps)).toBe(2);
+      expect(mcp.err()).toContain("Not logged in.");
+      // With a key the key is used, and nothing asks to sign in.
+      const keyed = harness(["projects", "--json"], { terminal: TERM }, { PLUSWITHAI_API_URL: API });
+      expect(await main(keyed.deps)).toBe(0);
+      expect(keyed.err()).not.toContain("signing in");
+    });
+
+    it("a bad --api-url is a usage error before any browser opens", async () => {
+      const { h } = fresh(["projects", "--api-url", "ftp://x"]);
+      expect(await main(h.deps)).toBe(2);
+      expect(strip(h.err())).toContain("--api-url must be an http(s) URL");
+      expect(h.opened).toEqual([]);
+    });
+
+    it("a sign-in cancelled in the browser ends the command with the login's exit code, nothing run", async () => {
+      const auth = fakeAuthServer({ anyLoopbackPort: true });
+      const h = harness(["projects"], { auth, terminal: TERM, callback: (u) => ({ error: "access_denied", state: u.searchParams.get("state")! }) }, NO_KEY);
+      expect(await main(h.deps)).toBe(1);
+      expect(strip(h.err())).toContain("error: Login cancelled in the browser.");
+      expect(h.fetchFn.mock.calls.some((c) => new URL(String(c[0])).pathname === "/projects")).toBe(false);
+      expect(h.disk[CREDS_FILE]).toBeUndefined();
+    });
+
+    it("a login the server revoked: found before the command starts, signed in again, and the command runs", async () => {
+      const state = await loggedIn({ revocation: true });
+      const copy = state.disk[CREDS_FILE]!;
+      expect(await main(next(["logout"], state).deps)).toBe(0);
+      const h = harness(["run", "-p", "shop", "-t", "a.spec.ts", "--json"], { auth: state.auth, callback: approving(state.auth), terminal: TERM }, NO_KEY);
+      h.disk[CREDS_FILE] = copy;
+      expect(await main(h.deps)).toBe(0);
+      expect(h.err()).toContain("Your login has expired or was revoked: signing in again.\n");
+      const started = h.fetchFn.mock.calls.filter((c) => new URL(String(c[0])).pathname === "/projects/shop/run-tests");
+      expect(started).toHaveLength(1);
+      expect(JSON.parse(h.disk[CREDS_FILE]!).refreshToken).not.toBe(JSON.parse(copy).refreshToken);
+    });
+
+    it("a revoked login whose new sign-in is cancelled: the command ends there, nothing started", async () => {
+      const state = await loggedIn({ revocation: true });
+      const copy = state.disk[CREDS_FILE]!;
+      expect(await main(next(["logout"], state).deps)).toBe(0);
+      const h = harness(["run", "-p", "shop", "-t", "a.spec.ts"], { auth: state.auth, terminal: TERM, callback: (u) => ({ error: "access_denied", state: u.searchParams.get("state")! }) }, NO_KEY);
+      h.disk[CREDS_FILE] = copy;
+      expect(await main(h.deps)).toBe(1);
+      expect(h.fetchFn.mock.calls.some((c) => new URL(String(c[0])).pathname === "/projects/shop/run-tests")).toBe(false);
+    });
+
+    it("a login without the device scope (from CLI 0.6.0) signs in again before sharing devices, and keeps the computer's id", async () => {
+      const state = await loggedIn();
+      const old = { ...JSON.parse(state.disk[CREDS_FILE]!), scope: "read run write", machineId: "m-0123456789abcdef01" };
+      const h = harness(["device", "connect", "--all"], { auth: state.auth, callback: approving(state.auth), terminal: TERM, route: refusing }, NO_KEY);
+      h.disk[CREDS_FILE] = JSON.stringify(old);
+      h.deps.device = fakeIo(READY_TOOLS);
+      expect(await main(h.deps)).toBe(3);
+      expect(h.err()).toContain("This login cannot share devices: signing in again.\n");
+      const saved = JSON.parse(h.disk[CREDS_FILE]!);
+      expect(saved.scope.split(" ")).toContain("device:connect");
+      expect(saved.machineId).toBe("m-0123456789abcdef01");
+      // Other commands do not need it: they keep the old login.
+      const reads = harness(["projects", "--json"], { auth: state.auth, terminal: TERM }, NO_KEY);
+      reads.disk[CREDS_FILE] = JSON.stringify(old);
+      expect(await main(reads.deps)).toBe(0);
+      expect(reads.err()).not.toContain("signing in");
+    });
+
+    it("a saved login with no scope at all counts as one without the device scope", async () => {
+      const state = await loggedIn();
+      const { scope: _dropped, ...old } = JSON.parse(state.disk[CREDS_FILE]!) as Record<string, unknown>;
+      const h = harness(["device", "connect", "--all"], { auth: state.auth, callback: approving(state.auth), terminal: TERM, route: refusing }, NO_KEY);
+      h.disk[CREDS_FILE] = JSON.stringify(old);
+      h.deps.device = fakeIo(READY_TOOLS);
+      expect(await main(h.deps)).toBe(3);
+      expect(h.err()).toContain("This login cannot share devices: signing in again.\n");
+      expect(h.err()).not.toContain("unexpected error");
+    });
+
+    it("a saved login to another API is not replaced: the command says which login it has", async () => {
+      const state = await loggedIn();
+      const h = harness(["projects"], { auth: state.auth, callback: approving(state.auth), terminal: TERM }, { PLUSWITHAI_API_KEY: undefined, PLUSWITHAI_API_URL: "https://api.pluswithai.com" });
+      Object.assign(h.disk, state.disk);
+      expect(await main(h.deps)).toBe(2);
+      expect(h.err()).toContain(`You are logged in to ${API}, not https://api.pluswithai.com`);
+      expect(h.opened).toEqual([]);
+    });
+
+    it("a server that cannot be reached is the command's to report: no sign-in for it", async () => {
+      const state = await loggedIn();
+      const h = harness(["projects"], { auth: state.auth, terminal: TERM }, NO_KEY);
+      Object.assign(h.disk, state.disk);
+      h.deps.fetch = (async () => { throw new Error("offline"); }) as unknown as typeof fetch;
+      expect(await main(h.deps)).toBe(3);
+      expect(h.err()).not.toContain("signing in");
+    });
   });
 
   it("an access token the server rejects is refreshed once and the call retried; the new tokens are saved", async () => {
@@ -837,7 +1162,7 @@ describe("main — login, logout and the stored login", () => {
     expect(JSON.parse(whoJson.out())).toMatchObject({ email: "me@example.com", auth: "login" });
   });
 
-  it("login turned away by the beta (open trial full): exit 1 with its reason, nothing saved", async () => {
+  it("login turned away by the server: exit 1 with its reason, nothing saved", async () => {
     const auth = fakeAuthServer({ anyLoopbackPort: true });
     const h = harness(["login"], {
       auth,
@@ -872,14 +1197,17 @@ describe("main — login, logout and the stored login", () => {
 describe("main — a terminal: rich tables and the spinner", () => {
   const TTY = { tty: true, columns: 100, errTty: true };
   const strip = (t: string) => t.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "");
+  /** The name in small block letters, as every short command starts. */
+  const SMALL = ["  █▀▄ █   █ █ ▄▀▀ █ ▄ █ █ ▀█▀ █▄█ ▄▀▄ █", "  █▀  █▄▄ █▄█ ▄█▀ ▀▄▀▄▀ █  █  █ █ █▀█ █"];
 
   it("projects in a terminal: no empty TITLE, no URL scheme, bold header; the spinner drawn and cleared before the table", async () => {
     const h = harness(["projects"], { terminal: TTY });
     expect(await main(h.deps)).toBe(0);
     expect(h.out()).toContain("\u001b[1mNAME\u001b[0m");
     // The harness clock is at 0, before the project was made: "just now".
-    expect(strip(h.out())).toBe("NAME  URL           CREATED\nshop  shop.example  just now\n");
-    expect(h.err()).toBe(`${CLEAR_LINE}⠋ Loading projects…${CLEAR_LINE}`);
+    // The short commands' look: the name in small block letters with the command, then everything under it moved in by the margin.
+    expect(strip(h.out())).toBe(`\n${SMALL[0]}\n${SMALL[1]}  projects\n\n  NAME  URL           CREATED\n  shop  shop.example  just now\n`);
+    expect(h.err()).toBe(`${CLEAR_LINE}  ⠋ Loading projects…${CLEAR_LINE}`);
     expect(h.spinners()).toEqual({ started: 1, stopped: 1 });
   });
 
@@ -918,7 +1246,46 @@ describe("main — a terminal: rich tables and the spinner", () => {
   it("an API error: the spinner line is cleared before the error", async () => {
     const h = harness(["projects"], { terminal: TTY, route: () => json({ error: "boom" }, 500) });
     expect(await main(h.deps)).toBe(3);
-    expect(h.err()).toBe(`${CLEAR_LINE}⠋ Loading projects…${CLEAR_LINE}error: 500 boom\n`);
+    expect(h.err()).toBe(`${CLEAR_LINE}  ⠋ Loading projects…${CLEAR_LINE}  \u001b[31merror:\u001b[0m 500 boom\n`);
+  });
+
+  it("every short command starts with the name and its own command; a narrow terminal gets them as text", async () => {
+    const first = async (argv: string[], columns = 100) => {
+      const h = harness(argv, { terminal: { ...TTY, columns }, files: ["a.spec.ts"] });
+      await main(h.deps);
+      const lines = strip(h.out()).split("\n");
+      expect(lines[0]).toBe("");
+      if (columns >= 60) expect(lines[1]).toBe(SMALL[0]);
+      return lines[columns >= 60 ? 2 : 1];
+    };
+    expect(await first(["whoami"])).toBe(`${SMALL[1]}  whoami`);
+    expect(await first(["tests", "-p", "shop"])).toBe(`${SMALL[1]}  tests · shop`);
+    expect(await first(["runs", "-p", "shop"])).toBe(`${SMALL[1]}  runs · shop`);
+    expect(await first(["run", "-p", "shop", "-t", "a.spec.ts"])).toBe(`${SMALL[1]}  run · shop`);
+    expect(await first(["pull", "-p", "shop"])).toBe(`${SMALL[1]}  pull · shop`);
+    expect(await first(["logout"])).toBe(`${SMALL[1]}  logout`);
+    expect(await first(["whoami"], 40)).toBe("  Pluswithai · whoami");
+    // --json is for scripts: never a line of its own, on a terminal or not.
+    const jsonOut = harness(["projects", "--json"], { terminal: TTY });
+    await main(jsonOut.deps);
+    expect(jsonOut.out().startsWith("[")).toBe(true);
+  });
+
+  it("doctor on a terminal: the name and the command, the report moved in, its marks in colour", async () => {
+    const h = harness(["doctor"], { terminal: TTY });
+    h.deps.device = fakeIo({ ...READY_TOOLS, scrcpy: { code: 1, stdout: "", stderr: "" } });
+    expect(await main(h.deps)).toBe(0);
+    expect(strip(h.out()).split("\n").slice(0, 4)).toEqual(["", SMALL[0], `${SMALL[1]}  doctor`, ""]);
+    expect(h.out()).toContain("  \u001b[32m✓\u001b[0m adb (Android)");
+    expect(h.out()).toContain("  \u001b[33m!\u001b[0m scrcpy (optional)");
+    expect(strip(h.out())).toContain("\n  Ready to share your Android and iOS devices.\n");
+  });
+
+  it("stderr alone a terminal (stdout piped): the levels in colour, nothing moved in, stdout as it was", async () => {
+    const h = harness(["projects"], { terminal: { tty: false, columns: 80, errTty: true }, route: () => json({ error: "boom" }, 500) });
+    expect(await main(h.deps)).toBe(3);
+    expect(h.err()).toContain(`${CLEAR_LINE}\u001b[31merror:\u001b[0m 500 boom\n`);
+    expect(h.out()).toBe("");
   });
 
   it("pull: a spinner while it downloads", async () => {
@@ -941,7 +1308,7 @@ describe("main — a terminal: rich tables and the spinner", () => {
     });
     expect(await main(h.deps)).toBe(0);
     const err = h.err();
-    expect(err.startsWith(`${CLEAR_LINE}⠋ Starting runs…${CLEAR_LINE}`)).toBe(true);
+    expect(err.startsWith(`${CLEAR_LINE}  ⠋ Starting runs…${CLEAR_LINE}`)).toBe(true);
     expect(err.indexOf("retrying in 1s")).toBeGreaterThan(err.indexOf("Starting runs…"));
     expect(h.spinners()).toEqual({ started: 1, stopped: 1 });
   });
@@ -957,5 +1324,64 @@ describe("main — a terminal: rich tables and the spinner", () => {
     expect(await main(h.deps)).toBe(0);
     // A table into a pipe stays plain text whatever the colour: only the layout of a terminal changes it.
     expect(h.out()).not.toContain("\u001b[");
+  });
+});
+
+describe("main — doctor and device", () => {
+  const strip = (t: string) => t.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "");
+  it("doctor prints the checks and exits 1 when no platform is ready", async () => {
+    const h = harness(["doctor"], {}, { PLUSWITHAI_API_KEY: undefined });
+    expect(await main(h.deps)).toBe(1);
+    expect(h.out()).toContain("✗ adb (Android): Not installed.");
+    expect(h.out()).toContain("Not ready: set up Android or iOS");
+  });
+
+  it("doctor exits 0 on a ready computer, and --json prints the checks", async () => {
+    const h = harness(["doctor", "--json"], {}, { PLUSWITHAI_API_KEY: undefined });
+    h.deps.device = fakeIo(READY_TOOLS);
+    expect(await main(h.deps)).toBe(0);
+    const doc = JSON.parse(h.out()) as { ok: boolean; platforms: { android: boolean; ios: boolean } };
+    expect(doc).toMatchObject({ ok: true, platforms: { android: true, ios: true } });
+  });
+
+  it("doctor at a terminal: numbered steps, picks and installs what is missing, then shows the new report", async () => {
+    const h = harness(["doctor"], { terminal: { tty: true, columns: 100, errTty: true, inTty: true } }, { PLUSWITHAI_API_KEY: undefined });
+    const tools = { ...READY_TOOLS, scrcpy: { code: 1, stdout: "", stderr: "" }, brew: { code: 0, stdout: "Homebrew 4.6.0", stderr: "" } };
+    h.deps.device = fakeIo(tools, {
+      run: vi.fn(async () => {
+        tools.scrcpy = { code: 0, stdout: "scrcpy 3.1", stderr: "" };
+        return 0;
+      }),
+    });
+    h.deps.prompt = () => scriptedPrompt([["return"], ["return"]]);
+    expect(await main(h.deps)).toBe(0);
+    const out = strip(h.out());
+    expect(out).toContain("  01/03  Checking this computer\n");
+    expect(out).toContain("  02/03  Choose what to install\n");
+    expect(out).toContain("  $ brew install scrcpy\n  ✓ scrcpy installed\n");
+    expect(out.indexOf("✓ scrcpy (optional): scrcpy 3.1")).toBeGreaterThan(out.indexOf("03/03  Installing"));
+    expect(h.deps.device.run).toHaveBeenCalledWith("brew", ["install", "scrcpy"]);
+  });
+
+  it("doctor at a terminal with nothing to install: one report, no question", async () => {
+    const h = harness(["doctor"], { terminal: { tty: true, columns: 100, errTty: true, inTty: true } }, { PLUSWITHAI_API_KEY: undefined });
+    h.deps.device = fakeIo(READY_TOOLS);
+    h.deps.prompt = () => scriptedPrompt([]);
+    expect(await main(h.deps)).toBe(0);
+    expect(strip(h.out()).match(/Ready to share/g)).toHaveLength(1);
+    expect(h.deps.device.run).not.toHaveBeenCalled();
+  });
+
+  it("device alone prints its help", async () => {
+    const h = harness(["device"], {}, { PLUSWITHAI_API_KEY: undefined });
+    expect(await main(h.deps)).toBe(0);
+    expect(h.out()).toContain("pluswithai device connect");
+  });
+
+  it("device connect refuses an API key: sharing devices needs the login", async () => {
+    const h = harness(["device", "connect", "--all"], {}, { PLUSWITHAI_API_KEY: KEY });
+    expect(await main(h.deps)).toBe(2);
+    expect(h.err()).toContain("sharing devices needs your login, and PLUSWITHAI_API_KEY is set");
+    expect(h.err()).toContain("Unset it for this command");
   });
 });

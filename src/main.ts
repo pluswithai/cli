@@ -1,14 +1,16 @@
 /**
  * Wires args, config, client, run and report together and turns every
- * outcome into an exit code (SPEC.md §3). All I/O arrives through MainDeps,
+ * outcome into an exit code. All I/O arrives through MainDeps,
  * so this whole file is tested without a network or a real process.
  */
+import { resolve } from "node:path";
 import { helpText, parseCommand, UsageError, type Command } from "./args.js";
 import { ApiError, apiKeyAuth, Client, type BearerSource } from "./client.js";
 import { ConfigError, hasApiKey, redact, resolveApiUrl, resolveConfig, type Config, type Env } from "./config.js";
-import { credentialStore, type CredentialIo, type CredentialStore } from "./credentials.js";
+import { credentialStore, type CredentialIo, type CredentialStore, type Credentials } from "./credentials.js";
 import { login, LOGIN_TIMEOUT_MS, LoginError, logout, type CallbackServer } from "./login.js";
 import { LoginSession } from "./session.js";
+import { DEVICE_SCOPE } from "./oauth.js";
 import {
   annotations,
   junitXml,
@@ -26,11 +28,18 @@ import {
 import { executeRun, NoTestsError } from "./run.js";
 import { executeHunt, HUNT_EXIT } from "./hunt.js";
 import { bugDetail, createHuntView, findBug } from "./hunt-view.js";
-import { colorOn, isCi, palette, richOn, startSpinner, withSpinner } from "./terminal.js";
-import { colorDepthOf } from "./wordmark.js";
+import { colorOn, isCi, palette, plain, richOn, startSpinner, withSpinner } from "./terminal.js";
+import { brandLines, styled } from "./style.js";
+import { colorDepthOf, wordmarkSmallLines } from "./wordmark.js";
 import { runMcpProxy } from "./mcp-proxy.js";
 import { defaultDir, LocalSetupError, pullProject, testLocally, type LocalDeps } from "./local.js";
 import { VERSION } from "./version.js";
+import { doctorText } from "./devices/doctor.js";
+import { offerInstall, stage } from "./devices/fix.js";
+import type { PromptIo } from "./prompts.js";
+import { HOST_DIR } from "./devices/host.js";
+import { MACHINE_ID, newMachineId } from "./devices/connect.js";
+import { deviceConnect, doctorReport, type DeviceIo } from "./devices/command.js";
 
 export interface MainDeps extends Omit<LocalDeps, "log">, CredentialIo {
   /** Where "pluswithai login" keeps its login (credentialsPath). */
@@ -48,18 +57,62 @@ export interface MainDeps extends Omit<LocalDeps, "log">, CredentialIo {
   appendFile(path: string, data: string): Promise<void>;
   /** stdin, one line at a time — the MCP stdio transport. */
   stdinLines(): AsyncIterable<string>;
-  /** Whether stdout (and stderr: `errTty`) is a terminal, and how wide it is. */
-  terminal(): { tty: boolean; columns: number; rows: number; errTty?: boolean };
+  /** Whether stdout (stderr: `errTty`, stdin: `inTty`) is a terminal, and how wide it is. */
+  terminal(): { tty: boolean; columns: number; rows: number; errTty?: boolean; inTty?: boolean };
   /** Calls `tick` every `ms` until the returned function is called (the spinner). */
   every(ms: number, tick: () => void): () => void;
   /** Registers a Ctrl+C handler; returns the function that removes it. */
   onInterrupt(handler: () => void): () => void;
+  /** This computer's devices, processes and terminal, for doctor and device connect. */
+  device: DeviceIo;
+  /** Key-by-key questions on the terminal (only used when stdin and stdout are terminals). */
+  prompt(): PromptIo;
 }
 
 export const EXIT = { ok: 0, failed: 1, usage: 2, api: 3, timeout: 4 } as const;
 
 const line = (text: string) => `${text}\n`;
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** What a short command's header names beside the wordmark ("run · shop"); null for the commands with a view of their own. */
+function shortLook(command: Command): string | null {
+  switch (command.kind) {
+    case "login":
+    case "logout":
+    case "doctor":
+    case "whoami":
+    case "projects":
+      return command.kind;
+    case "tests":
+    case "runs":
+    case "run":
+    case "pull":
+      return `${command.kind} · ${command.project}`;
+    case "hunt-stop":
+      return `bug hunt · ${command.project}`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * The look every command shares (style.ts), on a terminal only. A short command starts with its line and prints
+ * under it, moved in by the margin, its marks in colour; on stderr the levels ("error:", "warning:") are in colour
+ * for every command. Pipes, CI, NO_COLOR and --json get the text as it was.
+ */
+function withLook(deps: MainDeps, command: Command): MainDeps {
+  const term = deps.terminal();
+  const short = shortLook(command);
+  const rich = short !== null && !("json" in command && command.json) && richOn(term.tty, deps.env);
+  const errColor = colorOn(term.errTty === true, deps.env);
+  if (!rich && !errColor) return deps;
+  const out = styled(palette(colorOn(term.tty, deps.env)), true);
+  // `device connect` draws its own lines (devices/view.ts); its errors get the margin those have.
+  const live = command.kind === "device" && richOn(term.tty, deps.env);
+  const err = styled(palette(errColor), (rich || live) && term.errTty === true);
+  if (rich) deps.stdout(`\n${brandLines(palette(true), wordmarkSmallLines(colorDepthOf(deps.env.COLORTERM)), short, term.columns).join("\n")}\n\n`);
+  return { ...deps, stdout: rich ? (text) => deps.stdout(out(text)) : deps.stdout, stderr: (text) => deps.stderr(err(text)) };
+}
 
 export async function main(deps: MainDeps): Promise<number> {
   let command: Command;
@@ -80,22 +133,67 @@ export async function main(deps: MainDeps): Promise<number> {
     deps.stdout(line(VERSION));
     return EXIT.ok;
   }
+  deps = withLook(deps, command);
 
   const store = credentialStore(deps.credentialsFile, deps);
   if (command.kind === "login") return loginCommand(deps, store, command);
   if (command.kind === "logout") return logoutCommand(deps, store);
+  // Local checks need no login: doctor looks at this computer, bare "device" prints its help.
+  if (command.kind === "doctor") {
+    let doc = await doctorReport(deps.device, deps.env);
+    const term = deps.terminal();
+    const ask = !command.json && term.inTty === true && richOn(term.tty, deps.env);
+    const p = palette(colorOn(term.tty, deps.env));
+    if (ask) deps.stdout(line(stage(p, 1, "Checking this computer")));
+    deps.stdout(line(command.json ? JSON.stringify(doc, null, 2) : doctorText(doc)));
+    if (ask) {
+      const after = await offerInstall(
+        { device: deps.device, prompt: deps.prompt(), palette: p, platform: deps.device.machine().platform, out: (text) => deps.stdout(line(text)), recheck: () => doctorReport(deps.device, deps.env) },
+        doc,
+      );
+      if (after) {
+        doc = after;
+        deps.stdout(line(doctorText(doc)));
+      }
+    }
+    return doc.ok ? EXIT.ok : EXIT.failed;
+  }
+  if (command.kind === "device" && command.action === null) {
+    deps.stdout(line(helpText("device")));
+    return EXIT.ok;
+  }
 
+  // The key wins: with it set, the stored login is not even read.
+  let stored = hasApiKey(deps.env) ? null : await store.read();
+  // A person at a terminal is signed in on the way instead of told to run "pluswithai login".
+  const autoLogin = canSignIn(deps, command);
   let config: Config;
   try {
-    // The key wins: with it set, the stored login is not even read.
-    config = resolveConfig(command.global, deps.env, hasApiKey(deps.env) ? null : await store.read());
+    if (autoLogin && !stored) {
+      const signedIn = await autoSignIn(deps, store, resolveApiUrl(command.global, deps.env), "none");
+      if (typeof signedIn === "number") return signedIn;
+      stored = signedIn;
+    }
+    config = resolveConfig(command.global, deps.env, stored);
   } catch (e) {
     deps.stderr(line(`error: ${(e as ConfigError).message}`));
     return EXIT.usage;
   }
 
-  const auth: BearerSource = config.login ? new LoginSession(config.login, { fetch: deps.fetch, now: deps.now, store, sleep: deps.sleep }) : apiKeyAuth(config.apiKey);
-  const client = new Client({ apiUrl: config.apiUrl, auth, fetch: deps.fetch });
+  let session = config.login ? new LoginSession(config.login, { fetch: deps.fetch, now: deps.now, store, sleep: deps.sleep }) : null;
+  let auth: BearerSource = session ?? apiKeyAuth(config.apiKey);
+  let client = new Client({ apiUrl: config.apiUrl, auth, fetch: deps.fetch });
+  // A login that cannot do this command (expired, revoked, or from before device sharing): signed in again
+  // before the command starts anything.
+  const why = autoLogin && config.login ? await signInAgain(config.login, command, client) : null;
+  if (why) {
+    const signedIn = await autoSignIn(deps, store, config.apiUrl, why);
+    if (typeof signedIn === "number") return signedIn;
+    config = { ...config, login: signedIn };
+    session = new LoginSession(signedIn, { fetch: deps.fetch, now: deps.now, store, sleep: deps.sleep });
+    auth = session;
+    client = new Client({ apiUrl: config.apiUrl, auth, fetch: deps.fetch });
+  }
   const print = (json: boolean, value: unknown, text: string) => deps.stdout(line(json ? JSON.stringify(value, null, 2) : text));
   const json = "json" in command && command.json;
   const term = deps.terminal();
@@ -111,7 +209,8 @@ export async function main(deps: MainDeps): Promise<number> {
       case "whoami": {
         const me = await loading("Checking who you are…", () => client.me());
         const via = config.login ? "login" : "api-key";
-        print(command.json, { ...me, auth: via, apiUrl: config.apiUrl, credentialsFile: config.login ? store.path : null }, whoamiText(me, config.apiUrl, via));
+        // Named fields only: whatever else the server sends is not printed.
+        print(command.json, { userId: me.userId, email: me.email, auth: via, apiUrl: config.apiUrl }, whoamiText(me, config.apiUrl, via));
         return EXIT.ok;
       }
       case "projects": {
@@ -158,7 +257,7 @@ export async function main(deps: MainDeps): Promise<number> {
           `Pulled ${pulled.written} files into ${pulled.dir}${pulled.removed ? ` (removed ${pulled.removed} the project no longer has)` : ""}.\n` +
             `Run them: cd ${pulled.dir} && npm install && npx playwright install chromium && npx playwright test`,
         );
-        if (pulled.skipped.length) deps.stderr(line(`warning: skipped ${pulled.skipped.length} file(s) with unsafe paths: ${pulled.skipped.join(", ")}`));
+        if (pulled.skipped.length) deps.stderr(line(`warning: skipped ${pulled.skipped.length} file(s) with unsafe paths: ${plain(pulled.skipped.join(", "))}`));
         return EXIT.ok;
       }
       case "local":
@@ -169,7 +268,8 @@ export async function main(deps: MainDeps): Promise<number> {
           baseUrl: command.baseUrl,
           headed: command.headed,
           pull: command.pull,
-          env: deps.env,
+          // The project's own code runs here (npm install, the tests): it never gets the API key.
+          env: withoutApiKey(deps.env),
         });
       case "mcp":
         deps.stderr(line(`Pluswithai MCP proxy → ${config.apiUrl}/mcp`));
@@ -182,6 +282,8 @@ export async function main(deps: MainDeps): Promise<number> {
           log: (text) => deps.stderr(line(text)),
           lines: deps.stdinLines(),
         });
+      case "device":
+        return await deviceConnectCommand(deps, config, command, session, store);
     }
   } catch (e) {
     if (e instanceof LocalSetupError) {
@@ -199,10 +301,13 @@ export async function main(deps: MainDeps): Promise<number> {
       // No credits is the hunt's own failure, not the API's: the same exit as a hunt that ended in error.
       return e.status === 402 && command.kind === "hunt" ? HUNT_EXIT.failed : EXIT.api;
     }
-    deps.stderr(line(`unexpected error: ${redact(describe(e), config.apiKey)}`));
+    deps.stderr(line(`unexpected error: ${redact(plain(describe(e)), config.apiKey)}`));
     return EXIT.api;
   }
 }
+
+/** The environment without PLUSWITHAI_API_KEY (any case: Windows names are not case-sensitive). */
+const withoutApiKey = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "PLUSWITHAI_API_KEY"));
 
 const unauthorizedHint = (config: Config) =>
   config.login ? 'Run "pluswithai login" again.' : "Check PLUSWITHAI_API_KEY (create one on the app's API keys page).";
@@ -276,6 +381,49 @@ async function runCommand(
   return outcome.exitCode;
 }
 
+/**
+ * Whether a command may send the person to the browser to sign in: a terminal on both ends (stdin answers, stderr
+ * is read), not CI, no API key, and a command that talks to the API. The MCP proxy's stdin and stdout are the
+ * protocol, so it never does.
+ */
+function canSignIn(deps: MainDeps, command: Command): boolean {
+  const term = deps.terminal();
+  return term.inTty === true && term.errTty === true && !isCi(deps.env) && !hasApiKey(deps.env) && command.kind !== "mcp";
+}
+
+type SignInReason = "none" | "scope" | "expired";
+
+/** Why a saved login must sign in again before this command, or null when it will do. */
+async function signInAgain(login: Credentials, command: Command, client: Client): Promise<SignInReason | null> {
+  // A login from before device sharing (CLI 0.6.0) lacks its scope: the server would refuse it.
+  // A login saved without a scope has none.
+  const scopes = typeof login.scope === "string" ? login.scope.split(/\s+/) : [];
+  if (command.kind === "device" && !scopes.includes(DEVICE_SCOPE)) return "scope";
+  try {
+    await client.me();
+    return null;
+  } catch (e) {
+    // Only a refusal (401) signs in again: a network failure is the command's to report.
+    return e instanceof ApiError && e.status === 401 ? "expired" : null;
+  }
+}
+
+const SIGN_IN_LINE: Record<SignInReason, string> = {
+  none: "Not logged in: signing in first.",
+  scope: "This login cannot share devices: signing in again.",
+  expired: "Your login has expired or was revoked: signing in again.",
+};
+
+/** Signs in to `apiUrl` on the way, then the command goes on; the exit code when it could not. */
+async function autoSignIn(deps: MainDeps, store: CredentialStore, apiUrl: string, why: SignInReason): Promise<Credentials | number> {
+  deps.stderr(line(SIGN_IN_LINE[why]));
+  const done = await signIn(deps, store, apiUrl, true);
+  if (typeof done === "number") return done;
+  // An empty line, then the command's own output.
+  deps.stderr(line(`✓ ${loginText(done.account, apiUrl)}\n`));
+  return done;
+}
+
 async function loginCommand(deps: MainDeps, store: CredentialStore, command: Extract<Command, { kind: "login" }>): Promise<number> {
   let apiUrl: string;
   try {
@@ -284,14 +432,30 @@ async function loginCommand(deps: MainDeps, store: CredentialStore, command: Ext
     deps.stderr(line(`error: ${(e as ConfigError).message}`));
     return EXIT.usage;
   }
+  const creds = await signIn(deps, store, apiUrl, command.browser);
+  if (typeof creds === "number") return creds;
+  deps.stdout(line(loginText(creds.account, apiUrl)));
+  if (hasApiKey(deps.env)) deps.stderr(line("note: PLUSWITHAI_API_KEY is set, and it wins over this login until you unset it."));
+  return EXIT.ok;
+}
+
+/** The browser login, saved; the exit code when it did not finish. */
+async function signIn(deps: MainDeps, store: CredentialStore, apiUrl: string, browser: boolean): Promise<Credentials | number> {
   try {
-    const creds = await login(
-      { fetch: deps.fetch, now: deps.now, log: (t) => deps.stderr(line(t)), openBrowser: deps.openBrowser, callbackServer: deps.callbackServer, store, sleep: deps.sleep },
-      { apiUrl, browser: command.browser, timeoutMs: LOGIN_TIMEOUT_MS },
+    return await login(
+      {
+        fetch: deps.fetch,
+        now: deps.now,
+        log: (t) => deps.stderr(line(t)),
+        // A terminal that is not CI: the wait for the browser is a spinner, as every other wait.
+        ...(deps.terminal().errTty === true && !isCi(deps.env) ? { waiting: (label: string) => startSpinner({ write: deps.stderr, every: deps.every }, label) } : {}),
+        openBrowser: deps.openBrowser,
+        callbackServer: deps.callbackServer,
+        store,
+        sleep: deps.sleep,
+      },
+      { apiUrl, browser, timeoutMs: LOGIN_TIMEOUT_MS },
     );
-    deps.stdout(line(loginText(creds.account, apiUrl)));
-    if (hasApiKey(deps.env)) deps.stderr(line("note: PLUSWITHAI_API_KEY is set, and it wins over this login until you unset it."));
-    return EXIT.ok;
   } catch (e) {
     if (e instanceof LoginError) {
       deps.stderr(line(`error: ${e.message}`));
@@ -382,3 +546,65 @@ async function huntCommand(deps: MainDeps, client: Client, command: Extract<Comm
   );
 }
 
+
+const DEVICE_EXIT = { ok: EXIT.ok, failed: EXIT.failed, usage: EXIT.usage, refused: EXIT.api } as const;
+
+/** `pluswithai device connect`: needs the login, which also keeps this computer's id. */
+async function deviceConnectCommand(
+  deps: MainDeps,
+  config: Config,
+  command: Extract<Command, { kind: "device" }>,
+  session: LoginSession | null,
+  store: CredentialStore,
+): Promise<number> {
+  if (!session) {
+    // Only an API key gets here (resolveConfig), and with it set the stored login is never read.
+    deps.stderr(
+      line('error: sharing devices needs your login, and PLUSWITHAI_API_KEY is set (an API key cannot share devices). Unset it for this command; run "pluswithai login" first if you have not.'),
+    );
+    return EXIT.usage;
+  }
+  const login = session.credentials;
+  let machineId = login.machineId;
+  if (!machineId || !MACHINE_ID.test(machineId)) {
+    // Added to the login as it is on disk now: another pluswithai process may have refreshed it since this one
+    // read it, and writing the older tokens back would end the whole login (a rotated refresh token used again).
+    const onDisk = await store.read();
+    const current = onDisk && onDisk.apiUrl === login.apiUrl ? onDisk : login;
+    machineId = current.machineId && MACHINE_ID.test(current.machineId) ? current.machineId : newMachineId();
+    if (current.machineId !== machineId) await store.write({ ...current, machineId });
+  }
+  const term = deps.terminal();
+  const outcome = await deviceConnect(deps.device, {
+    apiUrl: config.apiUrl,
+    machineId,
+    token: () => session.token(),
+    renew: () => session.renew(),
+    fetch: deps.fetch,
+    env: deps.env,
+    devices: command.devices,
+    all: command.all,
+    useOpen: command.useOpen,
+    useUsb: command.useUsb,
+    yes: command.yes,
+    name: command.name,
+    account: command.account,
+    // Absolute: the host starts in that folder, where a relative path would point somewhere else.
+    hostDir: command.hostDir ? resolve(command.hostDir) : HOST_DIR,
+    // Questions are read from stdin and written to stderr: those two decide whether it can ask.
+    tty: term.inTty === true && term.errTty === true,
+    version: VERSION,
+    out: (t) => deps.stdout(line(t)),
+    err: (t) => deps.stderr(line(t)),
+    readText: deps.readText,
+    writePrivate: deps.writePrivate,
+    // iOS builds are approved key by key: only where a person can answer.
+    ...(term.inTty === true && term.tty && !isCi(deps.env) ? { prompt: { io: deps.prompt, palette: palette(colorOn(term.tty, deps.env), colorDepthOf(deps.env.COLORTERM)) } } : {}),
+    // A terminal a person watches: the long command's look. Pipes, CI and NO_COLOR keep one plain line per event.
+    ...(richOn(term.tty, deps.env)
+      ? { live: { write: deps.stdout, every: deps.every, columns: () => deps.terminal().columns, depth: colorDepthOf(deps.env.COLORTERM), now: deps.now } }
+      : {}),
+    onInterrupt: deps.onInterrupt,
+  });
+  return DEVICE_EXIT[outcome];
+}

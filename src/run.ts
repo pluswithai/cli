@@ -1,5 +1,5 @@
 /**
- * `pluswithai run`: start → poll → verdict (SPEC.md §2.1, §3). Time and
+ * `pluswithai run`: start → poll → verdict. Time and
  * sleeping are injected so the whole loop runs instantly under test.
  */
 import { ApiError, type RunResult, type RunTarget } from "./client.js";

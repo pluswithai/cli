@@ -1,18 +1,18 @@
 /**
- * An in-memory OAuth server shaped like Pluswithai's (src/mcp/oauth-routes.ts
- * in the backend): discovery, registration, authorize (consent auto-approved
- * by the test), token with PKCE and rotating refresh tokens, optional RFC 7009
- * revocation, and /me + /projects for pwao_ access tokens. Synchronous, so a
- * test's fetch can route to it.
+ * An in-memory OAuth server shaped like Pluswithai's: discovery,
+ * registration, authorize (consent auto-approved by the test), token with
+ * PKCE and rotating refresh tokens, optional RFC 7009 revocation, and /me +
+ * /projects for pwao_ access tokens. Synchronous, so a test's fetch can route
+ * to it.
  */
 import { createHash } from "node:crypto";
 
-export const API = "http://api.test";
+export const API = "https://api.test";
 
 export interface FakeAuthOptions {
   /** Offer an RFC 7009 revocation endpoint. */
   revocation?: boolean;
-  /** Match loopback redirect URIs on any port (the backend's RFC 8252 behaviour). */
+  /** Match loopback redirect URIs on any port (the server's RFC 8252 behaviour). */
   anyLoopbackPort?: boolean;
   /** Access token lifetime, seconds. */
   expiresIn?: number;
@@ -20,6 +20,8 @@ export interface FakeAuthOptions {
   email?: string;
   /** Answer this many token requests with 429 (Retry-After: 7) before serving them. */
   tokenLimited?: number;
+  /** The scope the server grants; the real one grants what the CLI asks for. */
+  scope?: string;
 }
 
 const json = (body: unknown, status = 200) =>
@@ -58,7 +60,7 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
     const refresh = `pwar_refresh${st.n}_${"y".repeat(20)}`;
     st.access.set(access, clientId);
     st.refresh.set(refresh, { clientId, rotated: false });
-    return json({ access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: opts.expiresIn ?? 3600, scope: "read run write" });
+    return json({ access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: opts.expiresIn ?? 3600, scope: opts.scope ?? "read run write device:connect" });
   };
 
   /** The browser's side: approve a consent for this authorize URL, as the user would. Returns the code. */
@@ -113,7 +115,7 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
     if (path === "/oauth/revoke" && method === "POST") {
       const p = Object.fromEntries(new URLSearchParams(String(init?.body)));
       st.revoked.push(p);
-      // Like the backend: a token of this client ends its whole connection (access and refresh).
+      // Like the server: a token of this client ends its whole connection (access and refresh).
       const owner = st.access.get(p.token!) ?? st.refresh.get(p.token!)?.clientId;
       if (owner === p.client_id) {
         for (const [t, c] of st.access) if (c === owner) st.access.delete(t);
@@ -122,9 +124,9 @@ export function fakeAuthServer(opts: FakeAuthOptions = {}) {
       return new Response(null, { status: 200 });
     }
     if (auth.startsWith("Bearer pwao_")) {
-      // The old backend wording, which a login must never show: the CLI replaces it.
+      // API key wording, which a login must never show: the CLI replaces it.
       if (!st.access.has(auth.slice(7))) return json({ error: "Invalid or revoked API key" }, 401);
-      if (path === "/me") return json({ userId: "u-login", email: opts.email ?? null, isAdmin: false });
+      if (path === "/me") return json({ userId: "u-login", email: opts.email ?? null });
       if (path === "/projects") return json({ projects: [{ name: "mine", url: "https://mine.example", createdAt: "2026-01-02T00:00:00Z" }] });
     }
     return undefined;

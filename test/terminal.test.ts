@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CLEAR_LINE, colorOn, fit, isCi, palette, relativeTime, richOn, SPINNER, startSpinner, withSpinner } from "../src/terminal.js";
+import { CLEAR_LINE, colorOn, fit, isCi, oneLine, palette, plain, relativeTime, richOn, SPINNER, startSpinner, webLink, withSpinner } from "../src/terminal.js";
 
 function clock() {
   const written: string[] = [];
@@ -103,5 +103,29 @@ describe("relativeTime (English, the largest whole unit)", () => {
     [800 * 86400, "2 years ago"],
   ])("%i s → %s", (s, text) => {
     expect(ago(s)).toBe(text);
+  });
+});
+
+describe("text from the server", () => {
+  it("drops control characters and direction overrides, keeps tabs and new lines", () => {
+    expect(plain("a\u001b[2J\u001b]0;pwned\u0007b")).toBe("a[2J]0;pwnedb");
+    expect(plain("x\u009b31my\u202Ez\u2066w")).toBe("x31myzw");
+    expect(plain("line\tone\nline two\r")).toBe("line\tone\nline two");
+  });
+
+  it("keeps one row: tabs and new lines become spaces, control characters go", () => {
+    expect(oneLine("a\tb\nc\r\nd\u001b[2Je")).toBe("a b c d[2Je");
+  });
+
+  it("shows only https links, or http on this computer", () => {
+    expect(webLink("https://pluswithai.com/v/1")).toBe("https://pluswithai.com/v/1");
+    expect(webLink("http://localhost:3000/v")).toBe("http://localhost:3000/v");
+    expect(webLink("http://example.com/v")).toBeNull();
+    expect(webLink("javascript:alert(1)")).toBeNull();
+    expect(webLink("file:///etc/passwd")).toBeNull();
+    expect(webLink("not a url")).toBeNull();
+    expect(webLink("")).toBeNull();
+    expect(webLink(null)).toBeNull();
+    expect(webLink(undefined)).toBeNull();
   });
 });
