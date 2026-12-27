@@ -165,7 +165,7 @@ One platform is enough:
 
 | | Needs |
 |---|---|
-| Android | `adb` and at least one virtual device (Android Studio → Device Manager) |
+| Android | `adb`, and at least one virtual device (Android Studio → Device Manager) or an Android phone on USB |
 | iOS | macOS with Xcode and at least one iPhone or iPad simulator |
 | Both | [maestro-runner](https://github.com/devicelab-dev/maestro-runner), which drives the devices. If it is missing, `device connect` offers to download version 1.1.31 from its GitHub release into `~/.maestro-runner`, and checks the download against a SHA-256 checksum pinned in the CLI. `--yes` installs it without asking. |
 | Optional | `scrcpy` (videos of Android bugs), `ffmpeg` (shorter bug videos) |
@@ -175,21 +175,30 @@ its share of it. macOS and Linux are supported; on Windows, use WSL.
 
 ### Which devices are shared
 
-Only emulators and simulators that are not running are offered: one that is
-open now, or a phone on USB, may be in use by you.
+The list has the emulators and simulators that are not running (one that is
+open now may be in use by you) and the Android phones on USB. Pick with the
+arrow keys and Space; nothing is picked at first.
+
+A phone on USB is yours, so nothing shares it for you: pick it in the list, or
+name it with `--device` or `--use-usb`. While it is shared, the terminal says
+when it is unplugged or its screen is locked. To keep the screen on while it
+charges, turn on **Stay awake** in the phone's Developer options.
+
+A team hunt gives each agent its own copy of an emulator or simulator. A phone
+on USB cannot be copied: a hunt on it runs with one agent.
 
 | Option | Shares |
 |---|---|
 | (none) | The devices you pick from the list |
 | `--device <id>` | Exactly these (repeatable), without asking |
-| `--all` | Every offered device, without asking |
+| `--all` | Every emulator and simulator offered, without asking |
 | `--use-open` | Also offer emulators and simulators that are running now |
-| `--use-usb` | Also offer Android phones on USB |
+| `--use-usb` | With `--all`: the Android phones on USB too |
 | `--name <name>` | How this computer appears in the app (default: its name) |
 | `--account <id>` | Share with a team you belong to instead of your own account |
 
 ```sh
-pluswithai device connect --all --use-open --yes   # unattended: every device, and maestro-runner if missing
+pluswithai device connect --all --use-open --yes   # unattended: every emulator and simulator, and maestro-runner if missing
 pluswithai device connect --device Pixel_8_API_35  # one device, no questions
 ```
 
@@ -204,6 +213,7 @@ pluswithai device connect --device Pixel_8_API_35  # one device, no questions
   (taps, typing, swipes, asserts, waits, launching the app…): anything else is
   refused, such as shell commands, scripts, `${…}` JavaScript, file uploads,
   subflows from files, the clipboard, or steps that start another app.
+  On a real phone, airplane mode is refused too: it could stay without calls.
 - maestro-runner gets only the paths of your Android and Xcode tools, never
   the host's keys or the rest of your environment.
 - The agent sees and controls the whole screen of a shared device: with a
@@ -272,7 +282,7 @@ Other inputs:
 | `timeout` | 1800 | Seconds to wait for results |
 | `junit` | — | Also write a JUnit XML report to this path |
 | `api-url` | `https://api.pluswithai.com` | The Pluswithai API URL |
-| `version` | 0 | The CLI version to run; set it, e.g. `0.7.0`, to pin one |
+| `version` | 0 | The CLI version to run; set it, e.g. `0.8.0`, to pin one |
 
 Inside GitHub Actions, the CLI also:
 
@@ -339,6 +349,7 @@ Use a key with **Agent** access to get every tool. Logs go to stderr; stdout car
 | `PLUSWITHAI_API_KEY` | Required in CI; on your machine `pluswithai login` can replace it. When set, it wins over the login. There is no `--api-key` flag, because flags end up in your shell history. |
 | `PLUSWITHAI_API_URL` | Default `https://api.pluswithai.com` (or `--api-url`). Must be https; http only for `localhost` |
 | `PLUSWITHAI_APP_URL` | Default `https://pluswithai.com`, used for links (or `--app-url`) |
+| `NO_UPDATE_NOTIFIER` | Set to `1` to stop the notice about a newer version. It only appears in a terminal, never in CI or with `--json`, and asks npm once a day at most |
 
 ### Exit codes
 

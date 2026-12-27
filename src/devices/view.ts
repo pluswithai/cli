@@ -15,6 +15,7 @@ import { oneLine, palette, plain, SPINNER } from "../terminal.js";
 import { wordmarkLines, type ColorDepth } from "../wordmark.js";
 import { doctorText, type DoctorResult } from "./doctor.js";
 import { linkText, type LinkEvent } from "./connect.js";
+import type { PhoneNews } from "./phones.js";
 
 export interface DeviceView {
   /** A question's text as it is asked, after anything redrawn in place is put away. */
@@ -33,6 +34,8 @@ export interface DeviceView {
   sharing(names: string[], computer: string): void;
   /** Something that happens on the link to the server. */
   link(event: LinkEvent): void;
+  /** A shared phone was unplugged or locked, or can be used again. */
+  phone(news: PhoneNews): void;
   error(text: string): void;
   /** Ctrl+C: the sessions end and the devices this CLI started are shut down. */
   stopping(): void;
@@ -63,6 +66,10 @@ export function plainDeviceView(out: (text: string) => void, err: (text: string)
     link: (event) => {
       const text = linkText(event);
       if (text) out(oneLine(text));
+    },
+    phone: (news) => {
+      out(news.text);
+      if (news.tip) out(news.tip);
     },
     error: (text) => err(`error: ${plain(text)}`),
     stopping: () => out(STOPPING),
@@ -107,6 +114,8 @@ export function liveDeviceView(term: LiveTerminal, err: (text: string) => void):
   let connectedAt: number | null = null;
   let online = false;
   let shared = 0;
+  /** Of the shared devices, the phones that are unplugged now. */
+  let away = 0;
   /** After an error that ends the command: only a step is drawn from then on. */
   let over = false;
   /** While a question is open: lines to print once it is answered. */
@@ -123,7 +132,9 @@ export function liveDeviceView(term: LiveTerminal, err: (text: string) => void):
     const rows = slow.slice(0, BUSY_ROWS).map((b) => `${PAD}${spin()} ${b.who ? `${b.who} ${p.dim("·")} ` : ""}${p.dim(`${b.words}…`)}`);
     if (slow.length > BUSY_ROWS) rows.push(`${PAD}${p.dim(`  and ${slow.length - BUSY_ROWS} more`)}`);
     const status = online
-      ? `${p.green("●")} ${p.bold(p.green("SHARING"))} ${p.dim(`· ${plural(shared, "device")} · ${clock(now - connectedAt)} · Ctrl+C to stop`)}`
+      ? shared && away === shared
+        ? `${p.yellow("●")} ${p.bold(p.yellow("NO DEVICE"))} ${p.dim(`· plug the phone in again · ${clock(now - connectedAt)} · Ctrl+C to stop`)}`
+        : `${p.green("●")} ${p.bold(p.green("SHARING"))} ${p.dim(`· ${plural(shared - away, "device")} · ${clock(now - connectedAt)} · Ctrl+C to stop`)}`
       : `${p.yellow("●")} ${p.bold(p.yellow("RECONNECTING"))} ${p.dim("· your devices stay as they are · Ctrl+C to stop")}`;
     return ["", ...rows, PAD + status];
   };
@@ -140,6 +151,8 @@ export function liveDeviceView(term: LiveTerminal, err: (text: string) => void):
       return PAD + text;
     },
     pause: async (ask) => {
+      // The step that led to the question is over, as with question().
+      step = null;
       held = [];
       block.clear();
       try {
@@ -206,6 +219,10 @@ export function liveDeviceView(term: LiveTerminal, err: (text: string) => void):
         case "idle":
           return void busy.delete(event.id);
       }
+    },
+    phone: (news) => {
+      away = news.away;
+      print([`${PAD}${news.good ? mark.ok : mark.warn} ${news.text}`, ...(news.tip ? [`${PAD}  ${p.dim(news.tip)}`] : [])]);
     },
     error: (text) => {
       step = null;

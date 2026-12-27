@@ -11,7 +11,7 @@ import fs from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import { createLocal, releaseLocal, localFrame, localIosErrors, startLocalRecording, listLocalDevices, deleteCopies, deleteStaleCopies, androidAlive, reviveLocal, DeviceError, EMULATOR_LOG_DIR } from "./local-devices.mjs";
+import { createLocal, releaseLocal, localFrame, localIosErrors, startLocalRecording, listLocalDevices, deleteCopies, deleteStaleCopies, androidAlive, reviveLocal, onRealPhone, DeviceError, EMULATOR_LOG_DIR } from "./local-devices.mjs";
 import { readTree, guardTap, lookalikes, tidySteps } from "./screen-tree.mjs";
 import { needsSwipeFix, pixelSwipesToPercent, runnerHierarchy, runnerScreenSize, runnerTest, toMaestroTree } from "./maestro-runner.mjs";
 import { routeKind, keyFits, buildAllowed, checkSteps, checkFlow, MAX_BODY_BYTES, MAX_BUILD_BYTES, MAX_RECORDED_STEPS, oneAtATime, personalHost, cloudHost, takeKeys, scrubLocal, HOST_DATA_DIR, parseDeviceAllowlist, lowRamWarning, SCREENSHOT_MIN_MS, drivenAppId, androidAppErrors, watchDevice, safeId, buildsToDrop, buildApprovals, SHA256 } from "./host-guard.mjs";
@@ -50,6 +50,8 @@ const SESSION_HARD_TIMEOUT = "30m";
 const RUN_HARD_TIMEOUT = "8m";
 // A session nobody called for this long loses its device.
 const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_MS ?? 10 * 60_000);
+/** How long a session waits for the build it asked for: an upload may take 5 minutes (relayTimeoutMs). */
+const BUILD_WAIT_MS = Number(process.env.BUILD_WAIT_MS ?? 5.5 * 60_000);
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -359,6 +361,8 @@ class Session {
     this.actions = [];
     this.busy = null;
     this.starting = null;
+    /** When this session last asked for a build the host does not have (BUILD_WAIT_MS); 0 = it is not waiting for one. */
+    this.buildAskedAt = 0;
     /** An emulator restart in progress (revive): calls wait for it, a little. */
     this.restarting = null;
     this.lastUsed = Date.now();
@@ -390,7 +394,8 @@ class Session {
     const d = this.device;
     return {
       session: this.id,
-      device: d ? "ready" : this.starting ? "starting" : "off",
+      // A build on its way counts as starting: it takes a minute or more, and "off" said nothing about it.
+      device: d ? "ready" : this.starting || Date.now() - this.buildAskedAt < BUILD_WAIT_MS ? "starting" : "off",
       platform: d?.platform ?? this.starting?.platform ?? null,
       build: d?.build ?? this.starting?.build ?? null,
       instanceId: d?.inst.id ?? null,
@@ -440,7 +445,12 @@ class Session {
     if (this.starting) return this.starting.promise;
     if (platform !== "ios" && platform !== "android") throw new HttpError(400, "platform is ios or android");
     const buildFile = build ? buildPath(build) : null;
-    if (buildFile && !(await fs.access(buildFile).then(() => true, () => false))) throw new HttpError(409, `the host does not have build ${build}`, "need-build");
+    if (buildFile && !(await fs.access(buildFile).then(() => true, () => false))) {
+      this.buildAskedAt = Date.now();
+      this.lastError = null;
+      throw new HttpError(409, `the host does not have build ${build}`, "need-build");
+    }
+    this.buildAskedAt = 0;
     if (buildFile) await touchBuild(buildFile);
     this.lastError = null;
     const promise = (async () => {
@@ -614,8 +624,7 @@ class Session {
     this.clips.clear();
     const d = this.device;
     this.device = null;
-    if (this.mcp) await this.mcp.close().catch(() => {});
-    this.mcp = null;
+    await this.closeMcp();
     await fs.rm(this.scratchDir(), { recursive: true, force: true }).catch(() => {});
     if (d) await deleteDevice(d.inst);
   }
@@ -655,8 +664,7 @@ class Session {
     if (local) void local.recorder.stop().catch(() => {}).then(() => fs.rm(local.file, { force: true })).catch(() => {});
     this.frameCache = null;
     this.lastTree = null;
-    if (this.mcp) await this.mcp.close().catch(() => {});
-    this.mcp = null;
+    await this.closeMcp();
     await reviveLocal(d.inst, d.buildFile);
     // Stopped while it restarted: the new emulator goes back too.
     if (this.device !== d) return releaseLocal(d.inst);
@@ -667,6 +675,13 @@ class Session {
   /** Where this session's device tools write files of their own (a step's takeScreenshot). */
   scratchDir() {
     return path.join(TMP_DIR, `session-${safeId(this.id)}`);
+  }
+
+  /** The next call opens a new one (callTool). */
+  async closeMcp() {
+    const mcp = this.mcp;
+    this.mcp = null;
+    await mcp?.close().catch(() => {});
   }
 
   async inspect() {
@@ -763,7 +778,7 @@ class Session {
     steps = tidy.steps;
     // The person's computer: no scripts, no files outside the session, no other app.
     // Checked on what runs: after tidySteps.
-    const checked = MY ? checkSteps(steps, { appId: this.appId ?? undefined }) : { ok: true };
+    const checked = MY ? checkSteps(steps, { appId: this.appId ?? undefined, phone: onRealPhone(this.device?.inst) }) : { ok: true };
     if (!checked.ok) return { ok: false, error: checked.error };
     if (MY && record && this.steps.length + steps.length > MAX_RECORDED_STEPS) return { ok: false, error: `A session records at most ${MAX_RECORDED_STEPS} steps: save the test, then start the app again.` };
     const d = this.need();
@@ -835,6 +850,8 @@ class Session {
       await this.recQueue;
       return await replay({ id: runId || `${Date.now().toString(36)}-${safeId(name)}`, name, appId: this.appId, steps: this.steps, inst: d.inst, buildFile: d.buildFile, recordVideo: !this.rec });
     } finally {
+      // `maestro test` put its own driver on the device: the one this session's MCP talked to is dead.
+      await this.closeMcp();
       this.busy = null;
     }
   }
@@ -905,6 +922,9 @@ async function runFlowOnce(runId, { yaml, build, platform, os, device, model, de
   let inst = null;
   try {
     inst = await createDevice(plat, buildFile, { hardTimeout: RUN_HARD_TIMEOUT, purpose: "run", os, device, model, deviceId, owner: `run-${runId}` });
+    // Only now is it known which device the run got: a real phone refuses more than an emulator.
+    const onDevice = MY ? checkFlow(flow.header, flow.steps, { phone: onRealPhone(inst) }) : { ok: true };
+    if (!onDevice.ok) throw new HttpError(400, onDevice.error, "bad-step");
     // The flow's appId must be the app the build installed: a saved flow never drives another app of the computer.
     const driven = drivenAppId({ personal: MY, built: MY ? inst.appId : null, asked: flow.appId });
     if (!driven.appId) throw new HttpError(400, driven.error, "bad-app");

@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import os from "node:os";
-import { chosenOrCopy, iosAppErrorPredicate, pickOrder, personalHost, HOST_DATA_DIR, MAX_HOST_BOOTED, MAX_UNPACKED_BUILD_BYTES, NOT_APPROVED } from "./host-guard.mjs";
+import { chosenOrCopy, iosAppErrorPredicate, phoneName, pickOrder, personalHost, screenLocked, HOST_DATA_DIR, MAX_HOST_BOOTED, MAX_UNPACKED_BUILD_BYTES, NOT_APPROVED } from "./host-guard.mjs";
 
 const run = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -58,11 +58,35 @@ async function adbDevices() {
     .map(([serial]) => serial);
 }
 
-/** An emulator as the person knows it: its AVD, the phone model it plays and its Android version. */
+/** Whether an adb serial is a phone's: an emulator's always starts the same way. */
+const isPhone = (serial) => !String(serial).startsWith("emulator-");
+
+/** Whether a session's device is a real phone. The iOS ones are always simulators, whose ids look like a phone's. */
+export const onRealPhone = (inst) => !!inst?.local && inst.platform === "android" && isPhone(inst.serial);
+
+/** An Android device as the person knows it: an emulator by its AVD and the model it plays, a phone by its own name. */
 async function androidShown(serial) {
   const prop = async (name) => (await run("adb", ["-s", serial, "shell", "getprop", name], { timeout: 10_000 }).catch(() => ({ stdout: "" }))).stdout.trim() || null;
-  const [name, model, os] = await Promise.all([avdName(serial), prop("ro.product.model"), prop("ro.build.version.release")]);
-  return { name: name || null, model, os };
+  const [model, os] = await Promise.all([prop("ro.product.model"), prop("ro.build.version.release")]);
+  if (!isPhone(serial)) return { name: (await avdName(serial)) || null, model, os };
+  const [market, maker] = await Promise.all([prop("ro.product.marketname"), prop("ro.product.manufacturer")]);
+  return { name: phoneName({ market, maker, model }), model: null, os };
+}
+
+/** The phones plugged in and what they are called, read once each: the CLI lists the devices every few seconds. */
+const phones = new Map();
+async function phoneShown(serial) {
+  if (phones.has(serial)) return phones.get(serial);
+  const shown = await androidShown(serial);
+  // A phone that did not answer is asked again the next time.
+  if (shown.name) phones.set(serial, shown);
+  return shown;
+}
+
+/** Whether a phone's screen is locked or off now; null when it does not say. Filtered on the phone: both reports are long, and one has its owner's name. */
+async function phoneLocked(serial) {
+  const { stdout } = await run("adb", ["-s", serial, "shell", "dumpsys trust | grep -o '(current).*deviceLocked=[01]'; dumpsys power | grep mWakefulness="], { timeout: 5_000 }).catch(() => ({ stdout: "" }));
+  return screenLocked(stdout);
 }
 
 async function avdName(serial) {
@@ -493,7 +517,7 @@ function claimAndInstall(platform, buildFile, ios, { owner, hardTimeout, os: wan
         deviceName: shown.name,
         deviceModel: shown.model,
         // The AVD an emulator runs, read now: a stuck one restarts as this AVD, never another.
-        avd: platform === "android" && String(serial).startsWith("emulator-") ? shown.name : null,
+        avd: platform === "android" && !isPhone(serial) ? shown.name : null,
         tunnel: null,
         serial,
         appId,
@@ -525,7 +549,7 @@ export async function androidAlive(serial) {
  */
 export async function reviveLocal(inst, buildFile) {
   const old = inst.serial;
-  if (inst.platform !== "android" || !String(old).startsWith("emulator-")) {
+  if (inst.platform !== "android" || isPhone(old)) {
     throw new DeviceError(503, "The phone stopped answering over USB. Ask the person to unlock it or plug it in again; do not call the device again in this turn.", "device-stuck");
   }
   // Only the AVD the person shared: unknown, nothing boots in its place.
@@ -561,15 +585,20 @@ export function releaseLocal(inst) {
  * The computer's devices, for `pluswithai device connect` to list:
  * running Android devices
  * and AVDs not running, iOS simulators. USB phones are marked, so the CLI
- * does not offer them by default; `state: "booted"` is one open now.
+ * never picks one for the person, and say whether their screen is locked;
+ * `state: "booted"` is one open now.
  */
 export async function listLocalDevices() {
   const serials = await adbDevices();
+  for (const serial of phones.keys()) if (!serials.includes(serial)) phones.delete(serial);
   const android = await Promise.all(
     serials.map(async (serial) => {
-      const usb = !serial.startsWith("emulator-");
-      const avd = usb ? "" : await avdName(serial);
-      return { id: serial, name: avd || serial, platform: "android", state: "booted", ...(usb ? { usb: true } : {}), avd };
+      if (isPhone(serial)) {
+        const [{ name, os }, locked] = await Promise.all([phoneShown(serial), phoneLocked(serial)]);
+        return { id: serial, name: name ?? serial, platform: "android", ...(os ? { os } : {}), state: "booted", usb: true, ...(locked === null ? {} : { locked }), avd: "" };
+      }
+      const avd = await avdName(serial);
+      return { id: serial, name: avd || serial, platform: "android", state: "booted", avd };
     }),
   );
   const off = (await listAvds())

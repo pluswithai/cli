@@ -83,6 +83,40 @@ describe("checklist", () => {
     expect(t.text()).toContain("  ✓ Q none\n");
   });
 
+  it("starts the hints in one column", () => {
+    const t = fakeIo();
+    void checklist(t.io, p, "Q", [{ label: "Redmi Note 11", hint: "USB", checked: false }, { label: "Pixel_8", hint: "emulator", checked: false }]);
+    expect(t.out[1]).toContain("  › □ Redmi Note 11  USB\n    □ Pixel_8        emulator\n");
+  });
+
+  it("a list taller than the terminal shows the part around the cursor, one row per choice", async () => {
+    const t = fakeIo(40);
+    // Through cancelOnAbort, as the devices are asked for.
+    const io = cancelOnAbort({ ...t.io, rows: 10 }, new AbortController().signal);
+    const list = Array.from({ length: 7 }, (_, i) => ({ label: `iPhone ${i + 1}`, hint: "iOS 26.5 simulator, a model with a long name", checked: false }));
+    const answer = checklist(io, p, "Q", list);
+    const row = (n: number, here = false) => `  ${here ? "›" : " "} □ iPhone ${n}  iOS 26.5 simulator, a m…`;
+    expect(t.out[1]!.split("\n").slice(0, -2)).toEqual(["  ? Q", row(1, true), row(2), row(3), row(4), "    ↓ 3 more"]);
+    t.press("down", "down", "down");
+    expect(t.out.at(-1)!.split("\n").slice(0, -2)).toEqual([expect.stringContaining("  ? Q"), "    ↑ 1 more", row(2), row(3), row(4, true), row(5), "    ↓ 2 more"]);
+    t.press("up", "up", "up", "up");
+    expect(t.out.at(-1)!.split("\n").slice(1, -2)).toEqual(["    ↑ 3 more", row(4), row(5), row(6), row(7, true)]);
+    t.press("space", "return");
+    await expect(answer).resolves.toEqual([false, false, false, false, false, false, true]);
+  });
+
+  it("with a text for it, enter with nothing picked keeps the list open and says so until the next key", async () => {
+    const t = fakeIo();
+    const answer = checklist(t.io, p, "Q", [{ label: "Pixel 8", checked: false }], "Pick one first.");
+    t.press("return");
+    expect(t.stop).not.toHaveBeenCalled();
+    expect(t.out.at(-1)).toContain("    Pick one first.\n");
+    t.press("space");
+    expect(t.out.at(-1)).toContain("    1/1 · ↑↓ move");
+    t.press("return");
+    await expect(answer).resolves.toEqual([true]);
+  });
+
   it("paints the cursor row, the picked box and the hint", () => {
     const t = fakeIo();
     void checklist(t.io, color, "Q", choices());
@@ -219,14 +253,16 @@ describe("cancelOnAbort", () => {
 });
 
 describe("nodePromptIo", () => {
-  function fakeStreams(columns: number | undefined) {
+  function fakeStreams(columns: number | undefined, rows?: number) {
     const stdin = Object.assign(new EventEmitter(), { setRawMode: vi.fn(), resume: vi.fn(), pause: vi.fn() });
-    const stdout = { write: vi.fn(), columns };
+    const stdout = { write: vi.fn(), columns, rows };
     return { stdin, stdout, io: nodePromptIo(stdin as any, stdout as any) };
   }
 
-  it("writes to stdout and reads its width, 80 when unknown", () => {
-    const a = fakeStreams(120);
+  it("writes to stdout and reads its width, 80 when unknown, and its height", () => {
+    const a = fakeStreams(120, 40);
+    expect(a.io.rows).toBe(40);
+    expect(fakeStreams(80, 0).io.rows).toBeUndefined();
     a.io.write("hi");
     expect(a.stdout.write).toHaveBeenCalledWith("hi");
     expect(a.io.columns).toBe(120);

@@ -33,6 +33,9 @@
   remembered by their SHA-256 in `~/.pluswithai/approved-builds.json`, a file
   only you can read. Without a terminal to ask in, and even with `--yes`, iOS
   builds are refused.
+- In a terminal, once a day at most, the CLI asks the npm registry for its
+  latest version number. The request carries nothing about you or your account.
+  `NO_UPDATE_NOTIFIER=1` turns it off.
 - After `pluswithai login`, the login is saved in a file only you can read,
   and refreshed on its own. `pluswithai logout` revokes it.
 

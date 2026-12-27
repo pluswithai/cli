@@ -12,7 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { ApiError } from "../client.js";
-import { VERSION } from "../version.js";
+import { UPDATE_COMMAND, VERSION } from "../version.js";
 import { oneLine } from "../terminal.js";
 import {
   BodyAssembler,
@@ -42,7 +42,7 @@ export const DEVICE_POLL_MS = 15_000;
 export const BACKOFF_MIN_MS = 1_000;
 export const BACKOFF_MAX_MS = 30_000;
 const TICKET_TIMEOUT_MS = 30_000;
-export const UPDATE_HINT = "Update the CLI: npm i -g @pluswithai/cli";
+export const UPDATE_HINT = `Update the CLI: ${UPDATE_COMMAND}`;
 
 export interface LinkSocket {
   send(data: string | Uint8Array): void;
@@ -89,7 +89,7 @@ export interface LinkDeps {
   host: { base: string; key: string };
   /** Resolves with a message when the local host stops. */
   hostStopped: Promise<string>;
-  hello: Omit<LinkHello, "type" | "protocol" | "devices">;
+  hello: Omit<LinkHello, "type" | "protocol" | "devices" | "acks">;
   /** The picked devices as they are now. */
   devices(): Promise<DeviceInfo[]>;
   /** What happens on the link, as it happens (LinkEvent); linkText gives its line. */
@@ -219,7 +219,8 @@ function session(socket: LinkSocket, deps: LinkDeps, devices: DeviceInfo[], on: 
   return new Promise<SessionEnd>((resolve) => {
     let welcomed = false;
     let done = false;
-    let lastPong = Date.now();
+    /** When the server was last heard: a pong, or anything else. A big body holds the pong back behind it. */
+    let lastHeard = Date.now();
     let shared = devices;
     const inflight = new Map<string, AbortController>();
     const assembling = new Map<string, { request: LinkRequest; assembler: BodyAssembler; timer: ReturnType<typeof setTimeout> }>();
@@ -313,7 +314,6 @@ function session(socket: LinkSocket, deps: LinkDeps, devices: DeviceInfo[], on: 
           on.welcome();
           return;
         case "pong":
-          lastPong = Date.now();
           return;
         case "error":
           if (frame.id) {
@@ -353,6 +353,7 @@ function session(socket: LinkSocket, deps: LinkDeps, devices: DeviceInfo[], on: 
         clearTimeout(pending.timer);
         if (!body) {
           pending.timer = idleTimer(chunk.id);
+          send(encodeFrame({ type: "ack", id: chunk.id, chunks: chunk.index + 1 }));
           return;
         }
         assembling.delete(chunk.id);
@@ -367,7 +368,7 @@ function session(socket: LinkSocket, deps: LinkDeps, devices: DeviceInfo[], on: 
     deps.signal.addEventListener("abort", onAbort, { once: true });
 
     const ping = setInterval(() => {
-      if (Date.now() - lastPong > PONG_TIMEOUT_MS) return finish({ code: 4000, reason: "no answer to pings", welcomed }, { code: 4000, reason: "no pong" });
+      if (Date.now() - lastHeard > PONG_TIMEOUT_MS) return finish({ code: 4000, reason: "no answer to pings", welcomed }, { code: 4000, reason: "no pong" });
       send(encodeFrame({ type: "ping" }));
     }, PING_MS);
 
@@ -391,11 +392,12 @@ function session(socket: LinkSocket, deps: LinkDeps, devices: DeviceInfo[], on: 
     socket.onMessage((data) => {
       // A socket that ended (replaced, timed out) may still deliver: nothing it says counts.
       if (done) return;
+      lastHeard = Date.now();
       if (typeof data === "string") onText(data);
       else onBinary(data);
     });
     socket.onClose((code, reason) => finish({ code, reason, welcomed }));
-    send(encodeFrame({ type: "hello", protocol: PROTOCOL, ...deps.hello, devices: shared }));
+    send(encodeFrame({ type: "hello", protocol: PROTOCOL, ...deps.hello, devices: shared, acks: true }));
   });
 }
 

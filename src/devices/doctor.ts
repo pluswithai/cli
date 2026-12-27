@@ -1,8 +1,8 @@
 /**
  * `pluswithai doctor`: what this computer needs to share its devices, per
  * platform, with the command that installs anything missing. One platform
- * is enough: Android (adb and an emulator) or iOS (Xcode's simulators, on
- * macOS). maestro-runner drives both.
+ * is enough: Android (adb, and an emulator or a phone on USB) or iOS
+ * (Xcode's simulators, on macOS). maestro-runner drives both.
  */
 import { installDisplay, type Manager, type Tool } from "./install.js";
 import { RUNNER_VERSION, type RunnerInfo } from "./runner.js";
@@ -74,6 +74,13 @@ export function emulatorPath(env: Record<string, string | undefined>, platform: 
   return platform === "win32" ? `${sdk}\\emulator\\emulator.exe` : `${sdk}/emulator/emulator`;
 }
 
+/** The phones "adb devices" lists: ready, or plugged in and still waiting for the person to allow this computer. */
+export function phonesOnUsb(adbDevices: string): { ready: number; waiting: number } {
+  const states = [...adbDevices.matchAll(/^(?!emulator-)\S+[ \t]+(device|unauthorized)[ \t]*\r?$/gm)].map((m) => m[1]);
+  const ready = states.filter((s) => s === "device").length;
+  return { ready, waiting: states.length - ready };
+}
+
 const firstLine = (r: ExecResult) => (r.stdout || r.stderr).trim().split("\n")[0]!;
 
 async function checks(deps: DoctorDeps): Promise<DoctorCheck[]> {
@@ -101,17 +108,28 @@ async function checks(deps: DoctorDeps): Promise<DoctorCheck[]> {
         },
   );
 
-  // Android: adb, and an emulator to boot.
+  // Android: adb, and a device: an emulator to boot, or a phone plugged in.
   const adb = await deps.exec("adb", ["version"]);
   out.push({ name: "adb", ok: adb.code === 0, detail: adb.code === 0 ? firstLine(adb) : "Not installed.", fix: installHint("adb", os), needed: "android" });
   let emulator = await deps.exec("emulator", ["-list-avds"]);
   if (emulator.code !== 0) emulator = await deps.exec(emulatorPath(deps.env, deps.platform, deps.home), ["-list-avds"]);
   const avds = emulator.code === 0 ? emulator.stdout.split("\n").map((s) => s.trim()).filter((s) => s && !/^(INFO|WARNING|ERROR)\b/.test(s)) : [];
+  const phones = adb.code === 0 ? phonesOnUsb((await deps.exec("adb", ["devices"])).stdout) : { ready: 0, waiting: 0 };
+  const onUsb = phones.ready ? `${phones.ready} phone${phones.ready === 1 ? "" : "s"} on USB` : "";
+  const has = [...avds, onUsb].filter(Boolean);
   out.push({
-    name: "Android emulator",
-    ok: avds.length > 0,
-    detail: avds.length ? avds.join(", ") : emulator.code === 0 ? "No virtual device yet." : "The Android SDK emulator is not installed.",
-    fix: "Android Studio → Device Manager → create a virtual device",
+    name: "Android device",
+    ok: has.length > 0,
+    detail: has.length
+      ? has.join(", ")
+      : phones.waiting
+        ? "The phone on USB has not allowed this computer yet."
+        : emulator.code === 0
+          ? "No virtual device yet, and no phone on USB."
+          : "The Android SDK emulator is not installed, and no phone is on USB.",
+    fix: phones.waiting
+      ? "Unlock the phone and accept \"Allow USB debugging\""
+      : "Android Studio → Device Manager → create a virtual device, or plug in an Android phone with USB debugging on",
     needed: "android",
   });
 
