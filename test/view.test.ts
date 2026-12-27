@@ -29,6 +29,8 @@ describe("device connect: plain lines", () => {
     view.link({ type: "idle", id: "a" });
     view.link({ type: "order", order: order(), suffix: "" });
     view.error("the server said no");
+    view.phone({ text: "Redmi is locked.", tip: "Stay awake.", good: false, away: 0 });
+    view.phone({ text: "Redmi is unplugged.", good: false, away: 1 });
     view.stopping();
     view.cleaned("Stopping emulator emulator-5554…", "device");
     view.stopped();
@@ -39,6 +41,9 @@ describe("device connect: plain lines", () => {
       'Sharing Pixel_8, iPhone 16 as "Ana\'s Mac".',
       "Connected. Your devices are ready for tests and hunts. Press Ctrl+C to stop sharing them.",
       '12:00:01  agent1 · Pixel_8 · tap "Login"',
+      "Redmi is locked.",
+      "Stay awake.",
+      "Redmi is unplugged.",
       "Stopping: ending the sessions and shutting down the devices this CLI started…",
       "Stopping emulator emulator-5554…",
       "Stopped.",
@@ -282,6 +287,22 @@ describe("device connect: on a terminal", () => {
     expect(h.lines.slice(-3)).toEqual(["  ! Connection lost: closed (1006). Trying again in 1 s…", "", "  ● RECONNECTING · your devices stay as they are · Ctrl+C to stop"]);
     h.view.link({ type: "connected", again: true });
     expect(h.lines.slice(-3)).toEqual(["  ✓ Connected again", "", "  ● SHARING · 0 devices · 01:00 · Ctrl+C to stop"]);
+    h.view.close();
+  });
+
+  it("says when a shared phone cannot be used, and never counts an unplugged one as shared", () => {
+    const h = terminal();
+    h.view.header("Ana's Mac");
+    h.view.sharing(["Redmi", "Pixel_8"], "Ana's Mac");
+    h.view.link(connected);
+    h.view.phone({ text: "Redmi is locked.", tip: "Stay awake.", good: false, away: 0 });
+    expect(h.lines.slice(-4)).toEqual(["  ! Redmi is locked.", "    Stay awake.", "", "  ● SHARING · 2 devices · 00:00 · Ctrl+C to stop"]);
+    h.view.phone({ text: "Redmi is unplugged.", good: false, away: 1 });
+    expect(h.lines.slice(-3)).toEqual(["  ! Redmi is unplugged.", "", "  ● SHARING · 1 device · 00:00 · Ctrl+C to stop"]);
+    h.view.phone({ text: "Galaxy is unplugged.", good: false, away: 2 });
+    expect(h.lines.at(-1)).toBe("  ● NO DEVICE · plug the phone in again · 00:00 · Ctrl+C to stop");
+    h.view.phone({ text: "Redmi is back.", good: true, away: 0 });
+    expect(h.lines.slice(-3)).toEqual(["  ✓ Redmi is back.", "", "  ● SHARING · 2 devices · 00:00 · Ctrl+C to stop"]);
     h.view.close();
   });
 

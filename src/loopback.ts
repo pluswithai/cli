@@ -9,16 +9,9 @@ import type { AddressInfo } from "node:net";
 import { win32 } from "node:path";
 import type { Env } from "./config.js";
 import type { CallbackReply, CallbackServer } from "./login.js";
+import { statusPage } from "./status-page.js";
 
-const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
-export function callbackPage(ok: boolean, message: string): string {
-  const title = ok ? "Logged in" : "Login did not finish";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Pluswithai CLI: ${title}</title>
-<meta name="viewport" content="width=device-width, initial-scale=1"></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 15vh auto; padding: 0 1rem; color: #111">
-<h1 style="font-size: 1.25rem">${title}</h1><p>${escapeHtml(message)}</p></body></html>`;
-}
+export const callbackPage = (ok: boolean, message: string) => statusPage({ title: ok ? "Logged in" : "Login did not finish", message });
 
 /** Listens on 127.0.0.1, port chosen by the system. */
 export async function startCallbackServer(): Promise<CallbackServer> {

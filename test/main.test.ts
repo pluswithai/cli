@@ -1194,6 +1194,46 @@ describe("main — login, logout and the stored login", () => {
   });
 });
 
+describe("main — a newer version", () => {
+  const TTY = { tty: true, columns: 100, errTty: true };
+  const NOTICE = /! Version 99\.0\.0 is available \(you have \d+\.\d+\.\d+\)\. Update: npm i -g @pluswithai\/cli\n$/;
+  const strip = (t: string) => t.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "");
+  /** The command, on a day npm has a newer version; `npm`: how many times it was asked. */
+  async function onTheDay(argv: string[], api: FakeApi = {}, env: Record<string, string | undefined> = {}) {
+    let npm = 0;
+    const h = harness(argv, { ...api, route: (_m, path) => (path.endsWith("/dist-tags") ? (npm++, json({ latest: "99.0.0" })) : api.route?.(_m, path)) }, env);
+    h.deps.now = () => 1_800_000_000_000;
+    const code = await main(h.deps);
+    return { code, npm, out: strip(h.out()), err: strip(h.err()), disk: h.disk };
+  }
+
+  it("is said once, after the command's own output, and changes nothing about how it ends", async () => {
+    const fine = await onTheDay(["whoami"], { terminal: TTY });
+    expect(fine).toMatchObject({ code: 0, npm: 1 });
+    expect(fine.err).toMatch(NOTICE);
+    expect(fine.disk["/cfg/pluswithai/update-check.json"]).toBe('{"checkedAt":1800000000000}\n');
+    const failed = await onTheDay(["tests", "-p", "nope"], { terminal: TTY });
+    expect(failed).toMatchObject({ code: 3, npm: 1 });
+    expect(failed.err).toMatch(NOTICE);
+    expect(failed.err.indexOf("error:")).toBeLessThan(failed.err.indexOf("Version 99"));
+  });
+
+  it.each<[string, string[], FakeApi, Record<string, string>]>([
+    ["in a pipe", ["whoami"], {}, {}],
+    ["with only stderr on a terminal", ["whoami"], { terminal: { tty: false, columns: 80, errTty: true } }, {}],
+    ["with only stdout on a terminal", ["whoami"], { terminal: { tty: true, columns: 80 } }, {}],
+    ["in CI", ["whoami"], { terminal: TTY }, { CI: "1" }],
+    ["with --json", ["whoami", "--json"], { terminal: TTY }, {}],
+    ["in the MCP server", ["mcp"], { terminal: TTY }, {}],
+    ["with --help", ["whoami", "--help"], { terminal: TTY }, {}],
+    ["when it is turned off", ["whoami"], { terminal: TTY }, { NO_UPDATE_NOTIFIER: "1" }],
+  ])("npm is not asked %s", async (_when, argv, api, env) => {
+    const h = await onTheDay(argv, api, env);
+    expect(h).toMatchObject({ code: 0, npm: 0 });
+    expect(h.err).not.toContain("is available");
+  });
+});
+
 describe("main — a terminal: rich tables and the spinner", () => {
   const TTY = { tty: true, columns: 100, errTty: true };
   const strip = (t: string) => t.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "");

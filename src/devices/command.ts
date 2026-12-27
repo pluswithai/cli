@@ -6,12 +6,13 @@
 import { join } from "node:path";
 import { NODE_CHECK, runDoctor, type DoctorResult, type ExecResult } from "./doctor.js";
 import { bootedNow, bootedSince, HostError, leftoverCopies, runDataDir, sharedDevices, staleDataDirs, startHost, type HostDevice, type HostProcess, type LocalHost } from "./host.js";
+import { phoneWatch } from "./phones.js";
 import { pickDevices, PickError } from "./pick.js";
 import { findRunner, installRunner, RUNNER_VERSION, RunnerError, runnerHome, runnerTarget, type RunnerInfo, type RunnerIo } from "./runner.js";
 import { runLink, type LinkEnd, type LinkSocket } from "./connect.js";
 import { liveDeviceView, plainDeviceView, STOPPING_STEP, type DeviceView, type LiveTerminal } from "./view.js";
 import { approvedBuildsPath, buildApprover, buildQuestion } from "./approvals.js";
-import { cancelOnAbort, confirm, type PromptIo } from "../prompts.js";
+import { cancelOnAbort, checklist, confirm, type PromptIo } from "../prompts.js";
 import type { Palette } from "../terminal.js";
 
 export interface DeviceIo extends RunnerIo {
@@ -67,7 +68,10 @@ export interface ConnectOptions {
   err(text: string): void;
   /** A terminal to draw on (view.ts); absent where the output is read as plain lines. */
   live?: LiveTerminal;
-  /** Key-by-key questions, where a person can answer them (stdin and stdout are terminals, not CI): iOS builds are approved here. */
+  /**
+   * Key-by-key questions, where a person can answer them (stdin and stdout are terminals, not CI): the devices are
+   * picked and iOS builds approved here.
+   */
   prompt?: { io(): PromptIo; palette: Palette };
   /** The approved iOS builds file (approvals.ts) is read and written with these. */
   readText(path: string): Promise<string | null>;
@@ -201,11 +205,22 @@ async function connectSteps(io: DeviceIo, opts: ConnectOptions, view: DeviceView
       useUsb: opts.useUsb,
       tty: opts.tty,
       ask: (q) => ask(io, view, q, signal),
+      ...(prompt
+        ? {
+            check: async (question, choices) => {
+              const picked = await view.pause(() => checklist(cancelOnAbort(prompt.io(), signal), prompt.palette, question, choices, "Pick a device with Space first."));
+              // Ctrl+C reaches a key-by-key question as a key, not as a signal.
+              if (!picked) throw new Stopped();
+              return picked;
+            },
+          }
+        : {}),
       log: (text, kind) => view.info(text, kind),
     });
     await host.allow(picked.map((d) => d.id));
     view.sharing(picked.map((d) => d.name), name);
     view.step("Connecting…");
+    const watchPhones = phoneWatch(picked, (news) => view.phone(news));
     const end = await runLink({
       apiUrl: opts.apiUrl,
       machineId: opts.machineId,
@@ -218,7 +233,12 @@ async function connectSteps(io: DeviceIo, opts: ConnectOptions, view: DeviceView
       host,
       hostStopped: host.stopped,
       hello: { version: opts.version, os: m.platform, arch: m.arch, ramGb: doctor.ramGb, machine: { name } },
-      devices: async () => sharedDevices(picked, await host.devices()),
+      devices: async () => {
+        const now = await host.devices();
+        // A listing that comes back once the sharing is over is no news.
+        if (!signal.aborted && !asking.signal.aborted) watchPhones(now);
+        return sharedDevices(picked, now);
+      },
       on: (event) => view.link(event),
       random: io.random,
       now: () => new Date(),

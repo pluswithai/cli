@@ -118,6 +118,11 @@ const NEVER = new Set([
   "runScript", "evalScript", "runShell", "assertTrue", "addMedia", "uploadFile", "saveAuthState", "assertScreenshot",
   "setClipboard", "clearKeychain", "assertWithAI", "assertNoDefectsWithAI", "extractTextWithAI",
 ]);
+/**
+ * Commands refused on a real phone only. A session that ends between turning airplane mode on and off leaves the
+ * phone without calls or messages, and nobody would know why. An emulator is nobody's phone: there they stay.
+ */
+const NOT_ON_A_PHONE = new Set(["setAirplaneMode", "toggleAirplaneMode"]);
 /** Keys whose value names a file: only these are path-checked, free text never is. */
 const FILE_KEYS = new Set(["takeScreenshot", "startRecording", "path", "output"]);
 /** Commands that name an app: only the session's own. */
@@ -184,8 +189,11 @@ function openLinkRefused(value) {
   return schemeOf(link) === null;
 }
 
+const phoneRefusal = (command, at) => refusal(`the "${command}" command on a real phone, which could be left without calls,`, at);
+
 /** A step is one allowed command: `- back`, or `- tapOn: …` (one key). */
-function stepRefused(step, at) {
+function stepRefused(step, at, ctx) {
+  if (ctx.phone && NOT_ON_A_PHONE.has(step)) return phoneRefusal(step, at);
   // A string step is a command name alone (`- back`); a one-line command with a value is not taken.
   if (typeof step === "string") return ALLOWED_COMMANDS.has(step) ? null : refusal(`the "${step.slice(0, 40)}" step`, at);
   if (!step || typeof step !== "object" || Array.isArray(step)) return refusal("a step that is not a command", at);
@@ -199,7 +207,7 @@ function stepsRefused(steps, at, ctx) {
   if (!Array.isArray(steps)) return refusal("steps must be a list", at);
   for (let i = 0; i < steps.length; i++) {
     const here = [...at, String(i)];
-    const found = refused(steps[i], here, ctx) ?? stepRefused(steps[i], here);
+    const found = refused(steps[i], here, ctx) ?? stepRefused(steps[i], here, ctx);
     if (found) return found;
   }
   return null;
@@ -220,6 +228,7 @@ function refused(value, at, ctx) {
     const here = [...at, key];
     if (MAESTRO_JS.test(key)) return refusal("Maestro JavaScript (${…})", here);
     if (NEVER.has(key)) return refusal(`the "${key}" command`, here);
+    if (ctx.phone && NOT_ON_A_PHONE.has(key)) return phoneRefusal(key, here);
     if (JS_KEYS.has(key)) return refusal(`a JavaScript condition (${key})`, here);
     // Nested commands (repeat, retry, runFlow) are steps: the same allow-list.
     if (key === "commands") {
@@ -248,11 +257,12 @@ function refused(value, at, ctx) {
 /**
  * The steps of one `act` or one run, checked after tidySteps and before
  * they reach Maestro. `appId`: the session's app; a command naming another
- * is refused. `{ ok: true }`, or `{ ok: false, error }` naming what was refused.
+ * is refused. `phone`: they run on a real phone, not on an emulator or a simulator.
+ * `{ ok: true }`, or `{ ok: false, error }` naming what was refused.
  */
-export function checkSteps(steps, { appId } = {}) {
+export function checkSteps(steps, { appId, phone = false } = {}) {
   if (!Array.isArray(steps)) return { ok: false, error: "steps must be a list" };
-  const found = stepsRefused(steps, [], { appId: appId ?? undefined });
+  const found = stepsRefused(steps, [], { appId: appId ?? undefined, phone });
   if (!found) return { ok: true };
   return { ok: false, error: `${found.what} is not allowed on this computer (at ${found.at}).` };
 }
@@ -261,16 +271,16 @@ export function checkSteps(steps, { appId } = {}) {
 const HEADER_KEYS = new Set(["appId", "name", "tags", "env", "jsEngine", "onFlowStart", "onFlowComplete"]);
 
 /** A saved flow: its header (appId, name, tags, env, onFlowStart, onFlowComplete) and its steps, by the same rules. */
-export function checkFlow(header, steps) {
+export function checkFlow(header, steps, { phone = false } = {}) {
   const head = header && typeof header === "object" && !Array.isArray(header) ? header : {};
   const appId = typeof head.appId === "string" ? head.appId : undefined;
   if (appId !== undefined && !APP_ID.test(appId)) return { ok: false, error: "the flow's appId is not an app id." };
   for (const [key, value] of Object.entries(head)) {
     if (!HEADER_KEYS.has(key)) return { ok: false, error: `the flow header key "${key}" is not allowed on this computer.` };
-    const found = key === "onFlowStart" || key === "onFlowComplete" ? stepsRefused(value, [key], { appId }) : refused(value, [key], { appId });
+    const found = key === "onFlowStart" || key === "onFlowComplete" ? stepsRefused(value, [key], { appId, phone }) : refused(value, [key], { appId, phone });
     if (found) return { ok: false, error: `${found.what} is not allowed on this computer (at ${found.at}).` };
   }
-  return checkSteps(steps, { appId });
+  return checkSteps(steps, { appId, phone });
 }
 
 // ---------- the runner's environment ----------
@@ -485,6 +495,28 @@ export function oneAtATime(busy) {
       running = false;
     }
   };
+}
+
+/**
+ * What a phone on USB is called: the name it is sold under ("Redmi Note 11") when it says it, else its maker and
+ * model ("Samsung SM-S911B"); null when it says neither. Never the name its owner gave it: that is personal.
+ */
+export function phoneName({ market, maker, model }) {
+  if (market) return market;
+  if (!model) return null;
+  if (!maker || model.toLowerCase().startsWith(maker.toLowerCase())) return model;
+  return `${maker[0].toUpperCase()}${maker.slice(1)} ${model}`;
+}
+
+/**
+ * Whether a phone's screen is locked or off, from what `dumpsys trust` and `dumpsys power` say; null when they say
+ * neither. Only the person's own user counts: a work profile has a lock of its own.
+ */
+export function screenLocked(text) {
+  const lock = String(text).match(/\(current\).*?\bdeviceLocked=([01])/)?.[1];
+  const wake = String(text).match(/\bmWakefulness=(\w+)/)?.[1];
+  if (!lock && !wake) return null;
+  return lock === "1" || (!!wake && wake !== "Awake");
 }
 
 /**

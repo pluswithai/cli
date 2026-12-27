@@ -101,7 +101,7 @@ export function callbackVerdict(q: URLSearchParams, state: string, issuer: strin
   const turnedAway = reason !== null && Object.hasOwn(TURNED_AWAY, reason) ? TURNED_AWAY[reason] : undefined;
   if (error === "access_denied" && turnedAway) return { error: new LoginError(turnedAway, 1), next };
   if (error === "access_denied") return { error: new LoginError("Login cancelled in the browser.", 1), next };
-  if (error !== null) return { error: new LoginError(`Login failed: ${plain(q.get("error_description") || error)}. ${again}`, 1), next };
+  if (error !== null) return { error: new LoginError(`Login failed: ${plain(q.get("error_description") || error).replace(/\.$/, "")}. ${again}`, 1), next };
   const code = q.get("code");
   if (!code) return { error: new LoginError(`The browser came back without a code. ${again}`, 1) };
   return { code };

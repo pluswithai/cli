@@ -65,6 +65,7 @@ describe("callbackVerdict", () => {
     ["a foreign issuer", { code: "c", state: "s", iss: "http://evil.test" }, /came from http:\/\/evil\.test, not https:\/\/api\.test/],
     ["a refusal", { error: "access_denied", state: "s" }, /^Login cancelled in the browser\.$/],
     ["an error with a description", { error: "server_error", error_description: "db down", state: "s" }, /Login failed: db down\./],
+    ["a description that is already a sentence", { error: "invalid_scope", error_description: "Unknown scope.", state: "s" }, /Login failed: Unknown scope\. Run/],
     ["an error without one", { error: "invalid_scope", state: "s" }, /Login failed: invalid_scope\./],
     ["no code", { state: "s" }, /without a code/],
   ])("refuses %s", (_l, fields, message) => {

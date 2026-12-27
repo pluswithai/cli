@@ -128,7 +128,7 @@ describe("connect: ticket and hello", () => {
     expect(h.urls[0]).toBe("wss://api.example/devices/connect?ticket=t1.x%2Fy&machineId=m-12345678");
     expect(h.urls[0]).not.toContain("tok");
     const hello = h.socket().frames()[0]!;
-    expect(hello).toEqual({ type: "hello", protocol: 1, version: "0.7.0", os: "darwin", arch: "arm64", ramGb: 32, machine: { name: "Ana's Mac" }, devices: [PIXEL] });
+    expect(hello).toEqual({ type: "hello", protocol: 1, version: "0.7.0", os: "darwin", arch: "arm64", ramGb: 32, machine: { name: "Ana's Mac" }, devices: [PIXEL], acks: true });
     expect(JSON.stringify(hello)).not.toMatch(/hostKey|host-key|hostname/);
     h.socket().receive({ type: "welcome", protocol: 1, machineId: "m-12345678" });
     expect(h.log).toContain("Connected. Your devices are ready for tests and hunts. Press Ctrl+C to stop sharing them.");
@@ -295,6 +295,25 @@ describe("connect: reconnects", () => {
 });
 
 describe("connect: heartbeat", () => {
+  // A server that sends a big app whole holds the pong back behind it: the connection is alive all the same.
+  it("stays connected while a body keeps arriving, however long the pong takes", async () => {
+    const h = harness();
+    await connected(h);
+    h.socket().receive({ type: "request", id: ID, method: "PUT", path: "/builds/app.apk", headers: {}, size: 200 });
+    for (const frame of chunkFrames(ID, new Uint8Array(200), 20)) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      h.socket().receive(frame);
+    }
+    await flush();
+    expect(h.sockets).toHaveLength(1);
+    expect(h.hostCalls).toHaveLength(1);
+    // Silent from here on: it reconnects as before.
+    await vi.advanceTimersByTimeAsync(PING_MS * 4);
+    expect(h.sockets[0]!.closed[0]).toEqual({ code: 4000, reason: "no pong" });
+    h.interrupt();
+    await h.run;
+  });
+
   it("pings every 25 s with the exact text, and reconnects after 60 s without a pong", async () => {
     const h = harness();
     await connected(h);
@@ -467,8 +486,14 @@ describe("connect: relaying requests", () => {
     h.socket().receive(frames[1]!);
     await flush();
     expect(h.hostCalls).toHaveLength(0);
+    // Each chunk is said to have arrived, so the server sends the next ones; the last one's answer is the host's.
+    expect(h.socket().frames().filter((f) => f.type === "ack")).toEqual([
+      { type: "ack", id: ID, chunks: 1 },
+      { type: "ack", id: ID, chunks: 2 },
+    ]);
     h.socket().receive(frames[2]!);
     await flush();
+    expect(h.socket().frames().filter((f) => f.type === "ack")).toHaveLength(2);
     expect(h.hostCalls).toHaveLength(1);
     expect(h.hostCalls[0]!.init.body).toEqual(body);
     // A chunk for no pending body is ignored.

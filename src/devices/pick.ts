@@ -1,9 +1,11 @@
 /**
- * Which of this computer's devices to share. By default only emulators and
- * simulators that are not running: a running one, or a phone on USB, may be
- * in use by the person right now. They are offered only when asked for
- * (--use-open, --use-usb) or named one by one (--device).
+ * Which of this computer's devices to share. A running emulator or simulator
+ * may be in use by the person right now: it is offered only when asked for
+ * (--use-open) or named (--device). A phone on USB is the person's own: it is
+ * in the list to pick from, never picked for them, and "every device" leaves
+ * it out unless they ask for it (--use-usb).
  */
+import type { Choice } from "../prompts.js";
 import type { HostDevice } from "./host.js";
 
 export interface PickOpts {
@@ -13,12 +15,14 @@ export interface PickOpts {
   all: boolean;
   /** Offer emulators and simulators that are running now. */
   useOpen: boolean;
-  /** Offer phones on USB. */
+  /** "Every device" (--all, or "all" as an answer) takes the phones on USB too. */
   useUsb: boolean;
   /** Whether the terminal can ask. */
   tty: boolean;
   /** Asks one question and returns the answer. */
   ask(question: string): Promise<string>;
+  /** Asks with a checkbox list and returns the picked flags; absent where keys cannot be read one by one. */
+  check?(question: string, choices: Choice[]): Promise<boolean[]>;
   /** Prints one line; "question" marks the one that heads the list to answer. */
   log(text: string, kind?: "question"): void;
 }
@@ -39,10 +43,25 @@ const kind = (d: HostDevice) => {
   const base = d.platform === "ios" ? "iOS simulator" : d.usb ? "Android phone (USB)" : "Android emulator";
   return d.model && d.model !== d.name ? `${base}, ${d.model}` : base;
 };
+const runningNow = (d: HostDevice) => (d.booted && !d.usb ? ", running" : "");
 
 /** The numbered list the person picks from. */
 export function pickLines(devices: HostDevice[]): string[] {
-  return devices.map((d, i) => `${String(i + 1).padStart(2)}. ${d.name}  ${kind(d)}${d.booted && !d.usb ? ", running" : ""}  [${d.id}]`);
+  return devices.map((d, i) => `${String(i + 1).padStart(2)}. ${d.name}  ${kind(d)}${runningNow(d)}  [${d.id}]`);
+}
+
+/** The checkbox list: nothing is picked at first. */
+export function pickChoices(devices: HostDevice[]): Choice[] {
+  const rows = devices.map((d) => ({
+    id: d.id,
+    label: d.name,
+    // Simulators of one name are told apart by their iOS; a phone says what sharing it means.
+    hint: d.usb ? [d.os && `Android ${d.os}`, "USB", "one agent, sees the whole screen"].filter(Boolean).join(" · ") : `${d.os ? kind(d).replace("iOS", `iOS ${d.os}`) : kind(d)}${runningNow(d)}`,
+  }));
+  return rows.map(({ id, label, hint }) => {
+    const twins = rows.filter((r) => r.label === label && r.hint === hint).length > 1;
+    return { label, hint: twins ? `${hint}  [${id}]` : hint, checked: false };
+  });
 }
 
 function leftOutHint(devices: HostDevice[], offered: HostDevice[]): string {
@@ -69,22 +88,35 @@ export async function pickDevices(devices: HostDevice[], opts: PickOpts): Promis
 async function choose(devices: HostDevice[], opts: PickOpts): Promise<HostDevice[]> {
   if (opts.devices.length) {
     const missing = opts.devices.filter((id) => !devices.some((d) => d.id === id));
-    if (missing.length) throw new PickError(`Not a device on this computer: ${missing.join(", ")}. Run without --device to see the list.`);
+    if (missing.length) {
+      const here = devices.map((d) => `\n  ${d.id}${d.name === d.id ? "" : `  ${d.name}`}  ${kind(d)}`).join("");
+      throw new PickError(`Not a device on this computer: ${missing.join(", ")}.${here ? ` Its devices, by id:${here}` : ' Run "pluswithai doctor".'}`);
+    }
     return devices.filter((d) => opts.devices.includes(d.id));
   }
-  if (!devices.length) throw new PickError("No emulator or simulator found on this computer. Run \"pluswithai doctor\".");
-  const offered = offerable(devices, opts);
-  if (!offered.length) throw new PickError(`No device to share.${leftOutHint(devices, offered)}`);
+  if (!devices.length) throw new PickError("No emulator, simulator or phone found on this computer. Run \"pluswithai doctor\".");
+  const asks = !opts.all && opts.tty;
+  const offered = offerable(devices, { useOpen: opts.useOpen, useUsb: opts.useUsb || asks });
+  const leftOut = leftOutHint(devices, offered);
+  if (!offered.length) throw new PickError(`No device to share.${leftOut}`);
   if (opts.all) return offered;
   if (!opts.tty) throw new PickError("No terminal to ask which devices to share: pass --device <id> or --all.");
 
-  opts.log("Which devices do you want to share?", "question");
+  const question = "Which devices do you want to share?";
+  if (opts.check) {
+    if (leftOut) opts.log(leftOut.trim());
+    const flags = await opts.check(question, pickChoices(offered));
+    return offered.filter((_d, i) => flags[i]);
+  }
+  opts.log(question, "question");
   for (const row of pickLines(offered)) opts.log(`  ${row}`);
-  const hint = leftOutHint(devices, offered);
-  if (hint) opts.log(hint.trim());
-  const answer = (await opts.ask('Numbers separated by commas, or "all": ')).trim().toLowerCase();
+  if (leftOut) opts.log(leftOut.trim());
+  // One word never shares the person's own phone, unless they said so with --use-usb.
+  const every = offerable(offered, { useOpen: true, useUsb: opts.useUsb });
+  const orAll = every.length === offered.length ? ', or "all"' : every.length ? ', or "all" but the phones on USB' : "";
+  const answer = (await opts.ask(`Numbers separated by commas${orAll}: `)).trim().toLowerCase();
   if (!answer) throw new PickError("No device picked: nothing to share.");
-  if (answer === "all") return offered;
+  if (answer === "all" && every.length) return every;
   const picked: HostDevice[] = [];
   for (const part of answer.split(",").map((p) => p.trim()).filter(Boolean)) {
     const n = Number(part);

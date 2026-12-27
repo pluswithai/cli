@@ -557,7 +557,7 @@ print the command that installs anything missing. In a terminal you can pick
 the missing tools and install them with Homebrew, winget or apt; nothing runs
 before you confirm. One platform is enough:
 
-  Android   adb and an Android emulator (Android Studio)
+  Android   adb, and an Android emulator (Android Studio) or a phone on USB
   iOS       Xcode's simulators (macOS)
   Both      maestro-runner, which drives the devices
   Optional  scrcpy (Android videos), ffmpeg (shorter bug videos)
@@ -577,19 +577,21 @@ terminal open while they are in use; Ctrl+C stops sharing, ends the
 sessions and recordings, and shuts down the devices it started.
 
 The CLI checks this computer (see "pluswithai doctor"), lists the devices
-and asks which to share. Emulators and simulators that are running now,
-and phones on USB, are not offered unless you ask for them. Nothing on
-this computer listens to the network: the CLI opens one outgoing
-connection to Pluswithai and every request comes back through it.
+and asks which to share. Android phones on USB are in the list, and only
+shared if you pick them; emulators and simulators that are running now are
+not offered unless you ask for them. Nothing on this computer listens to
+the network: the CLI opens one outgoing connection to Pluswithai and every
+request comes back through it.
 
 Needs your login (an API key cannot share devices): at a terminal it signs
 you in first when you are not.
 
 Options:
-  --device <id>    Share this device, no questions (repeatable; ids are in the list)
-  --all            Share every offered device, no questions
+  --device <id>    Share this device, no questions (repeatable; an id that is
+                   not here prints the ones that are)
+  --all            Share every emulator and simulator offered, no questions
   --use-open       Also offer emulators and simulators that are running now
-  --use-usb        Also offer Android phones on USB
+  --use-usb        With --all, share the Android phones on USB too
   --name <name>    How this computer appears in the app (default: its name)
   --account <id>   Share with a team you belong to (its account id) instead
                    of your own account

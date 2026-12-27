@@ -34,6 +34,7 @@ import { colorDepthOf, wordmarkSmallLines } from "./wordmark.js";
 import { runMcpProxy } from "./mcp-proxy.js";
 import { defaultDir, LocalSetupError, pullProject, testLocally, type LocalDeps } from "./local.js";
 import { VERSION } from "./version.js";
+import { updateNews } from "./update.js";
 import { doctorText } from "./devices/doctor.js";
 import { offerInstall, stage } from "./devices/fix.js";
 import type { PromptIo } from "./prompts.js";
@@ -134,7 +135,17 @@ export async function main(deps: MainDeps): Promise<number> {
     return EXIT.ok;
   }
   deps = withLook(deps, command);
+  // Asked while the command works, said after it. Only a person at a terminal is told: never a pipe, CI or --json.
+  const term = deps.terminal();
+  const told = term.errTty === true && richOn(term.tty, deps.env) && command.kind !== "mcp" && !("json" in command && command.json);
+  const news = told ? updateNews(deps, VERSION) : null;
+  const code = await execute(deps, command);
+  const text = await news;
+  if (text) deps.stderr(line(text));
+  return code;
+}
 
+async function execute(deps: MainDeps, command: Exclude<Command, { kind: "help" | "version" }>): Promise<number> {
   const store = credentialStore(deps.credentialsFile, deps);
   if (command.kind === "login") return loginCommand(deps, store, command);
   if (command.kind === "logout") return logoutCommand(deps, store);

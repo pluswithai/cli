@@ -18,6 +18,7 @@ import {
 } from "../src/oauth.js";
 import { credentialStore, credentialsPath, parseCredentials, type Credentials, type CredentialIo } from "../src/credentials.js";
 import { LoginSession, REFRESH_SKEW_MS } from "../src/session.js";
+import { statusPage } from "../src/status-page.js";
 import { browserCommand, callbackPage, openBrowser, startCallbackServer } from "../src/loopback.js";
 import { API, fakeAuthServer } from "./oauth-fake.js";
 
@@ -366,9 +367,16 @@ describe("LoginSession — refresh", () => {
 
 describe("loopback listener", () => {
   it("renders the page, escaping the message", () => {
-    expect(callbackPage(true, "ok")).toContain("<h1 style=\"font-size: 1.25rem\">Logged in</h1>");
+    expect(callbackPage(true, "ok")).toContain("<h1>Logged in</h1>");
     expect(callbackPage(false, `<b>"x" & 'y'</b>`)).toContain("&#60;b&#62;&#34;x&#34; &#38; &#39;y&#39;&#60;/b&#62;");
     expect(callbackPage(false, "no")).toContain("Login did not finish");
+  });
+
+  it("the status page takes a language and a script of ours", () => {
+    const page = statusPage({ title: "Conectado", message: "Ya puedes cerrar esta ventana.", lang: "es", script: "close()" });
+    expect(page).toContain('<html lang="es">');
+    expect(page).toContain("<script>close()</script>");
+    expect(statusPage({ title: "Connected", message: "" })).not.toContain("<script>");
   });
 
   it("listens on 127.0.0.1, ignores other paths, answers the callback once and hands over its query", async () => {

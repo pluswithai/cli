@@ -1,6 +1,6 @@
 {
   "name": "@pluswithai/cli",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Run Pluswithai tests, start AI bug hunts and share your own devices from the terminal or CI.",
   "license": "MIT",
   "repository": {

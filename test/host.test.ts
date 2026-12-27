@@ -227,7 +227,9 @@ describe("device rows", () => {
           { id: "emulator-5554", name: "Pixel_8", platform: "android", model: "Pixel 8", state: "booted" },
           { id: "R58M", name: "Galaxy", platform: "android", state: "booted", usb: true },
           { id: "UDID-1", name: "iPhone 16", platform: "ios", model: "iPhone 16", os: "26.5", state: "off" },
-          { id: "UDID-2", platform: "ios", state: "booted", usb: true },
+          { id: "R58N", name: "Redmi", platform: "android", os: "12", state: "booted", usb: true, locked: true },
+          { id: "R58O", name: "Moto", platform: "android", state: "booted", usb: true, locked: "yes" },
+          { id: "UDID-2", platform: "ios", state: "booted", usb: true, locked: true },
           { id: "", platform: "ios" },
           { id: "x", platform: "web" },
           "junk",
@@ -237,6 +239,8 @@ describe("device rows", () => {
       { id: "emulator-5554", name: "Pixel_8", platform: "android", booted: true, model: "Pixel 8", avd: "Pixel_8" },
       { id: "R58M", name: "Galaxy", platform: "android", booted: true, usb: true },
       { id: "UDID-1", name: "iPhone 16", platform: "ios", booted: false, model: "iPhone 16", os: "26.5" },
+      { id: "R58N", name: "Redmi", platform: "android", booted: true, usb: true, locked: true, os: "12" },
+      { id: "R58O", name: "Moto", platform: "android", booted: true, usb: true },
       { id: "UDID-2", name: "UDID-2", platform: "ios", booted: true },
     ]);
     expect(deviceRows(null)).toEqual([]);
@@ -268,7 +272,7 @@ describe("device rows", () => {
     expect(sharedDevices([avd, sim, usb], now)).toEqual([
       { id: "Pixel_8", name: "Pixel_8", platform: "android", state: "booted" },
       { id: "UDID-1", name: "iPhone 16", platform: "ios", model: "iPhone 16", os: "26.5", state: "booted" },
-      { id: "R58M", name: "Galaxy", platform: "android", state: "booted" },
+      { id: "R58M", name: "Galaxy", platform: "android", usb: true, state: "booted" },
     ]);
     expect(sharedDevices([avd, sim], [avd, sim]).map((d) => d.state)).toEqual(["off", "off"]);
   });

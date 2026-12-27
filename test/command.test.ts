@@ -361,6 +361,62 @@ describe("device connect: on a terminal", () => {
     expect(h.err).toEqual(['error: "9" is not a number from the list.']);
     expect(s.ticking()).toBe(false);
   });
+
+  const PHONE = { id: "r58m", name: "Redmi Note 11", platform: "android", os: "12", state: "booted", usb: true };
+  const keys = (...answers: string[][]) => ({ io: () => scriptedPrompt(answers), palette: palette(false) });
+
+  it("a phone on USB is in the list without a flag: picked with the keys, and only then shared", async () => {
+    const s = screen();
+    const h = setup({ opts: { live: s.live, all: false, prompt: keys(["return", "space", "return"]) }, listings: [{ devices: [PHONE, AVD] }] });
+    await flush(10);
+    expect(h.hostCalls.find((c) => c.init?.method === "POST")!.init!.body).toBe('{"devices":["r58m"]}');
+    expect(s.lines.join("\n")).toContain("Shared: Redmi Note 11. The agent sees and controls the whole screen");
+    expect(h.sockets[0]!.frames()[0]).toMatchObject({ devices: [{ id: "r58m", name: "Redmi Note 11", usb: true, state: "booted" }] });
+    h.interrupt();
+    expect(await h.run).toBe("ok");
+  });
+
+  it("Ctrl+C in the list of devices shares nothing and ends well", async () => {
+    const s = screen();
+    const h = setup({ opts: { live: s.live, all: false, prompt: keys(["escape"]) }, listings: [{ devices: [PHONE] }] });
+    expect(await h.run).toBe("ok");
+    expect(s.lines.at(-1)).toBe("  Stopped.");
+    expect(h.hostCalls.some((c) => c.init?.method === "POST")).toBe(false);
+    expect(h.sockets).toHaveLength(0);
+  });
+
+  it("a shared phone that is locked is said before the first hunt; the server is not told about the lock", async () => {
+    const s = screen();
+    const h = setup({ opts: { live: s.live, devices: ["r58m"], all: false }, listings: [{ devices: [{ ...PHONE, locked: true }] }] });
+    await flush(10);
+    expect(s.lines.join("\n")).toContain("  ! Redmi Note 11 is locked. Unlock it so the agent can use it.");
+    expect(JSON.stringify(h.sockets[0]!.frames()[0])).not.toContain("locked");
+    h.interrupt();
+    expect(await h.run).toBe("ok");
+  });
+
+  it("a listing that answers once the sharing is over says nothing", async () => {
+    let answer!: (r: Response) => void;
+    let calls = 0;
+    const late = new Promise<Response>((r) => (answer = r));
+    const s = screen();
+    const h = setup({
+      opts: {
+        live: s.live,
+        devices: ["r58m"],
+        all: false,
+        fetch: (async (url: string, init?: RequestInit) => {
+          if (url.endsWith("/devices") && init?.method !== "POST") return ++calls === 2 ? late : json({ devices: [PHONE] });
+          return url.endsWith("/ticket") ? json({ ticket: "tk" }) : new Response(null, { status: 204 });
+        }) as unknown as typeof fetch,
+      },
+    });
+    await flush(10);
+    h.interrupt();
+    answer(json({ devices: [] }));
+    expect(await h.run).toBe("ok");
+    expect(s.lines.join("\n")).not.toContain("unplugged");
+  });
 });
 
 describe("device connect: Ctrl+C at every stage", () => {

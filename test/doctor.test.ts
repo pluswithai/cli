@@ -1,6 +1,6 @@
 /** `pluswithai doctor`: one platform is enough, maestro-runner is needed, hints follow the OS. */
 import { describe, expect, it } from "vitest";
-import { doctorText, emulatorPath, nodeFits, runDoctor, type DoctorDeps } from "../src/devices/doctor.js";
+import { doctorText, emulatorPath, nodeFits, phonesOnUsb, runDoctor, type DoctorDeps } from "../src/devices/doctor.js";
 import type { ExecResult } from "../src/devices/doctor.js";
 import { GB, missing, ok } from "./device-fakes.js";
 
@@ -26,7 +26,7 @@ describe("runDoctor", () => {
   it("is ready with both platforms", async () => {
     const r = await runDoctor(deps({ ...ANDROID, ...IOS, scrcpy: ok("scrcpy 3.1"), ffmpeg: ok() }));
     expect(r).toMatchObject({ ok: true, platforms: { android: true, ios: true }, ramGb: 32 });
-    expect(r.checks.map((c) => c.name)).toEqual(["Node.js", "maestro-runner", "adb", "Android emulator", "iOS simulators", "scrcpy", "ffmpeg", "Memory"]);
+    expect(r.checks.map((c) => c.name)).toEqual(["Node.js", "maestro-runner", "adb", "Android device", "iOS simulators", "scrcpy", "ffmpeg", "Memory"]);
     expect(doctorText(r)).toContain("Ready to share your Android and iOS devices.");
     expect(doctorText(r)).toContain("✓ adb (Android): Android Debug Bridge version 1.0.41");
     expect(doctorText(r)).toContain("✓ maestro-runner (Android and iOS): 1.1.31 (/home/t/.maestro-runner/bin/maestro-runner)");
@@ -47,7 +47,7 @@ describe("runDoctor", () => {
     expect(none.ok).toBe(false);
     expect(doctorText(none)).toContain("Not ready: set up Android or iOS (one is enough)");
     expect(doctorText(none)).toContain("Xcode is not installed.");
-    expect(doctorText(none)).toContain("The Android SDK emulator is not installed.");
+    expect(doctorText(none)).toContain("The Android SDK emulator is not installed, and no phone is on USB.");
     const noRunner = await runDoctor(deps(ANDROID, { runner: null }));
     expect(noRunner).toMatchObject({ ok: false, platforms: { android: true } });
     expect(doctorText(noRunner)).toContain("pluswithai device connect installs it (version 1.1.31) after asking");
@@ -69,11 +69,34 @@ describe("runDoctor", () => {
       ),
     );
     expect(seen).toContain("/sdk/emulator/emulator");
-    expect(r.checks.find((c) => c.name === "Android emulator")!.detail).toBe("Pixel_9");
+    expect(r.checks.find((c) => c.name === "Android device")!.detail).toBe("Pixel_9");
     const noAvd = await runDoctor(deps({ adb: ok("adb"), emulator: ok("") }));
-    expect(noAvd.checks.find((c) => c.name === "Android emulator")!.detail).toBe("No virtual device yet.");
+    expect(noAvd.checks.find((c) => c.name === "Android device")!.detail).toBe("No virtual device yet, and no phone on USB.");
     const noSim = await runDoctor(deps({ xcrun: ok("== Devices ==") }));
     expect(noSim.checks.find((c) => c.name === "iOS simulators")!.detail).toBe("Xcode has no iPhone or iPad simulator.");
+  });
+
+  it("is ready for Android with a phone on USB and no emulator", async () => {
+    const withPhones = (devices: string, over: Record<string, ExecResult> = {}) =>
+      runDoctor(deps({}, { exec: async (command, args) => (command === "adb" ? ok(args[0] === "devices" ? `List of devices attached\n${devices}` : "adb") : (over[command] ?? missing)) }));
+    const device = (r: Awaited<ReturnType<typeof runDoctor>>) => r.checks.find((c) => c.name === "Android device")!;
+
+    const phone = await withPhones("r58m\tdevice\n");
+    expect(phone).toMatchObject({ ok: true, platforms: { android: true, ios: false } });
+    expect(device(phone).detail).toBe("1 phone on USB");
+    expect(device(await withPhones("r58m\tdevice\n192.168.1.7:5555\tdevice\n", { emulator: ok("Pixel_8\n") })).detail).toBe("Pixel_8, 2 phones on USB");
+
+    // Plugged in, and the person has not allowed this computer on the phone.
+    const waiting = await withPhones("r58m\tunauthorized\n");
+    expect(waiting.platforms.android).toBe(false);
+    expect(doctorText(waiting)).toContain('✗ Android device (Android): The phone on USB has not allowed this computer yet.\n    Unlock the phone and accept "Allow USB debugging"');
+    // A running emulator is not a phone.
+    expect((await withPhones("emulator-5554\tdevice\n")).platforms.android).toBe(false);
+  });
+
+  it("reads adb's list of phones", () => {
+    expect(phonesOnUsb("List of devices attached\n")).toEqual({ ready: 0, waiting: 0 });
+    expect(phonesOnUsb("* daemon started successfully\nList of devices attached\nr58m\tdevice\r\nabc\tunauthorized\nxyz\toffline\nemulator-5554\tdevice\n")).toEqual({ ready: 1, waiting: 1 });
   });
 
   it("gives Linux and Windows hints, and skips iOS off macOS", async () => {

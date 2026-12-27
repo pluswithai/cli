@@ -8,6 +8,7 @@
  *   request   (server → CLI)  one call to relay to the local host
  *   response  (CLI → server)  the local host's answer
  *   devices   (CLI → server)  a picked device booted or stopped
+ *   ack       (CLI → server)  how many chunks of a request's body arrived
  *   ping/pong                 liveness, sent by the CLI
  *   error     (CLI → server)  no answer from the local host for a request
  *             (server → CLI)  a request the server gave up on
@@ -47,6 +48,8 @@ export interface DeviceInfo {
   model?: string;
   /** Its system version ("26.5"), when the computer knows it without starting the device (simulators). */
   os?: string;
+  /** An Android phone on USB: one app session at a time, and no copy of it can be made. Absent from CLIs up to 0.7.0. */
+  usb?: true;
   state: DeviceState;
 }
 
@@ -65,6 +68,8 @@ export interface LinkHello {
   ramGb: number;
   machine: { name: string };
   devices: DeviceInfo[];
+  /** This CLI answers each chunk of a body with an `ack`, so the server sends no more than the line takes. */
+  acks: true;
 }
 
 export interface LinkWelcome {
@@ -95,13 +100,19 @@ export interface LinkDevices {
   devices: DeviceInfo[];
 }
 
+export interface LinkAck {
+  type: "ack";
+  id: string;
+  chunks: number;
+}
+
 export interface LinkError {
   type: "error";
   id?: string;
   message: string;
 }
 
-export type LinkFrame = LinkHello | LinkWelcome | LinkRequest | LinkResponse | LinkDevices | LinkError | { type: "ping" } | { type: "pong" };
+export type LinkFrame = LinkHello | LinkWelcome | LinkRequest | LinkResponse | LinkDevices | LinkAck | LinkError | { type: "ping" } | { type: "pong" };
 
 /** The frames the server sends; anything else is ignored. */
 export type ServerFrame = LinkWelcome | LinkRequest | LinkError | { type: "pong" };

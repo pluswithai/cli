@@ -37,6 +37,8 @@ export interface HostDevice {
   name: string;
   booted: boolean;
   usb?: boolean;
+  /** A phone whose screen is locked or off; absent when the host could not tell. */
+  locked?: boolean;
   model?: string;
   /** Its system version ("26.5"), when the host knows it (simulators). */
   os?: string;
@@ -122,6 +124,7 @@ export function deviceRows(listing: unknown): HostDevice[] {
         name,
         booted: v.state === "booted",
         ...(usb ? { usb: true } : {}),
+        ...(usb && typeof v.locked === "boolean" ? { locked: v.locked } : {}),
         ...(model ? { model } : {}),
         ...(os ? { os } : {}),
         // An emulator's name is its AVD: the same AVD runs under another id once booted.
@@ -164,7 +167,7 @@ function running(picked: HostDevice, now: HostDevice[]): boolean {
 
 /** The picked devices as the server is told about them. */
 export function sharedDevices(picked: HostDevice[], now: HostDevice[]): DeviceInfo[] {
-  return picked.map((d) => ({ id: d.id, name: d.name, platform: d.platform, ...(d.model ? { model: d.model } : {}), ...(d.os ? { os: d.os } : {}), state: running(d, now) ? "booted" : "off" }));
+  return picked.map((d) => ({ id: d.id, name: d.name, platform: d.platform, ...(d.model ? { model: d.model } : {}), ...(d.os ? { os: d.os } : {}), ...(d.usb ? { usb: true as const } : {}), state: running(d, now) ? "booted" : "off" }));
 }
 
 /** What to stop on exit: picked devices that were off when the CLI started and run now. */

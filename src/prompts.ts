@@ -4,7 +4,7 @@
  * one-line answer when it is confirmed.
  */
 import { emitKeypressEvents } from "node:readline";
-import { ESC, oneLine, type Palette } from "./terminal.js";
+import { ESC, fit, oneLine, type Palette } from "./terminal.js";
 import { PAD, rowsOf } from "./style.js";
 
 export interface Key {
@@ -15,6 +15,8 @@ export interface Key {
 export interface PromptIo {
   write(text: string): void;
   columns: number;
+  /** The terminal's height; absent when it is not known. */
+  rows?: number | undefined;
   /** Starts raw key reading; calls onKey per key press; returns stop(), which restores the terminal. */
   readKeys(onKey: (key: Key) => void): () => void;
 }
@@ -68,27 +70,42 @@ function ask<T>(io: PromptIo, lines: () => string[], onKey: (key: Key) => T | un
 
 /**
  * Checkbox list: up/down (and k/j) move, space toggles, "a" toggles all, enter confirms. Resolves the picked flags,
- * or null on Ctrl+C / Escape / "q". Enter with nothing picked resolves an all-false array.
+ * or null on Ctrl+C / Escape / "q". Enter with nothing picked resolves an all-false array, or, with `pickFirst`,
+ * keeps the list open and shows that text in the footer. A list taller than the terminal shows the part around the
+ * cursor: what has scrolled off the screen cannot be redrawn.
  */
-export function checklist(io: PromptIo, p: Palette, question: string, choices: Choice[]): Promise<boolean[] | null> {
+export function checklist(io: PromptIo, p: Palette, question: string, choices: Choice[], pickFirst?: string): Promise<boolean[] | null> {
   const picked = choices.map((c) => c.checked);
   const labels = choices.map((c) => oneLine(c.label));
   const title = oneLine(question);
+  // The hints start in one column.
+  const width = Math.max(0, ...labels.filter((_l, i) => choices[i]!.hint).map((l) => l.length));
+  const size = Math.max(3, (io.rows ?? Infinity) - 6);
+  const scrolls = choices.length > size;
   let cursor = 0;
+  let refused = false;
 
   const lines = (): string[] => {
     const rows = choices.map((c, i) => {
       const here = i === cursor;
       const box = picked[i] ? p.green("■") : p.dim("□");
-      const hint = c.hint ? `  ${p.dim(oneLine(c.hint))}` : "";
+      const about = oneLine(c.hint ?? "");
+      // A list that scrolls has one row per choice: the margin, the cursor and the box take 6 columns, the gap 2.
+      const hint = about ? `${" ".repeat(width - labels[i]!.length)}  ${p.dim(scrolls ? fit(about, io.columns - width - 8) : about)}` : "";
       return `${PAD}${here ? p.cyan("›") : " "} ${box} ${here ? p.bold(labels[i]!) : labels[i]}${hint}`;
     });
     const count = picked.filter(Boolean).length;
-    return [`${PAD}${p.cyan("?")} ${p.bold(title)}`, ...rows, `${PAD}  ${p.dim(`${count}/${choices.length} · ↑↓ move · Space select · a all · Enter confirm`)}`];
+    const footer = refused && pickFirst ? p.yellow(pickFirst) : p.dim(`${count}/${choices.length} · ↑↓ move · Space select · a all · Enter confirm`);
+    const top = Math.max(0, Math.min(cursor - Math.floor(size / 2), rows.length - size));
+    const below = rows.length - top - size;
+    const more = (arrow: string, n: number) => (n > 0 ? [`${PAD}  ${p.dim(`${arrow} ${n} more`)}`] : []);
+    return [`${PAD}${p.cyan("?")} ${p.bold(title)}`, ...more("↑", top), ...rows.slice(top, top + size), ...more("↓", below), `${PAD}  ${footer}`];
   };
 
   const onKey = (key: Key): boolean[] | null | undefined => {
     if (isCancel(key) || key.name === "q") return null;
+    refused = isEnter(key) && !!pickFirst && !picked.some(Boolean);
+    if (refused) return undefined;
     if (isEnter(key)) return [...picked];
     const n = choices.length;
     if (!n) return undefined;
@@ -148,6 +165,9 @@ export function cancelOnAbort(io: PromptIo, signal: AbortSignal): PromptIo {
     get columns() {
       return io.columns;
     },
+    get rows() {
+      return io.rows;
+    },
     readKeys(onKey) {
       const stop = io.readKeys(onKey);
       // Later, never inside readKeys: the question has its stop() only once readKeys returns.
@@ -171,6 +191,9 @@ export function nodePromptIo(stdin: NodeJS.ReadStream, stdout: NodeJS.WriteStrea
     write: (text) => void stdout.write(text),
     get columns() {
       return stdout.columns || 80;
+    },
+    get rows() {
+      return stdout.rows || undefined;
     },
     readKeys(onKey) {
       emitKeypressEvents(stdin);

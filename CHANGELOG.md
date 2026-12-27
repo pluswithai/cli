@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0
+
+- **Android phones on USB** are in the list `device connect` asks you to pick
+  from, with their model and Android version. Nothing shares one for you:
+  `--all` leaves them out unless you add `--use-usb`.
+- A bug hunt on a phone starts a single agent, because a real phone cannot be
+  copied.
+- `device connect` says when a shared phone is unplugged or its screen is
+  locked, and when it can be used again.
+- Steps that turn on airplane mode are refused on a real phone, so a test you
+  stop halfway does not leave it without calls.
+- A large app reaches your computer on a slow connection: the connection stays
+  open while it arrives, and other requests no longer wait behind it.
+- You pick the devices with the arrow keys and Space.
+- **`pluswithai doctor`** accepts a phone on USB: an Android emulator is not
+  needed to share one.
+- The CLI says when a newer version is available. In a terminal, it asks npm
+  once a day; `NO_UPDATE_NOTIFIER=1` turns it off.
+- The page the browser shows at the end of `pluswithai login` has a new look.
+
 ## 0.7.0
 
 - **`pluswithai device connect`**: share your Android emulators and iOS
